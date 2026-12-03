@@ -7,7 +7,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 async fn run_script(tx: &Sender<Bytes>, cmd: String) -> Result<CommandResult> {
-    match Dialog::script(tx, cmd.clone(), Duration::from_secs(120)).await? {
+    match Dialog::confirmed_script(tx, cmd.clone(), Duration::from_secs(120)).await? {
         Some(res) => Ok(res),
         None => Err(Error::OperationTimeout.into()),
     }

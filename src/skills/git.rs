@@ -69,12 +69,11 @@ pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Res
         .await?;
 
     let cfg = Config::get();
-    let messages = Messages::new()
+    let mut messages = Messages::new()
         .system(vec![cfg.llm.diff_prompt().into()])
         .user(vec![
             format!("Analyze the following git diff:\n\n```diff\n{diff}\n```").into(),
-        ])
-        .wrap();
+        ]);
 
     #[derive(Deserialize, Schema)]
     struct DiffAnalysis {
@@ -84,7 +83,7 @@ pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Res
 
     let mut response = Completions::try_from(cfg.llm.diff_options())?
         .schema(DiffAnalysis::schema())
-        .send(messages)
+        .send(&mut messages)
         .await?;
 
     let mut json_str = String::new();
@@ -323,13 +322,13 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
         let confirmation = Dialog::confirm(
             tx,
             "There are unstaged or untracked changes not added via `git add`. Include them in the commit?".to_string(),
-            Some(Confirmation::No),
+            Some(Confirm::No),
             Duration::from_secs(120),
         )
         .await?;
 
         match confirmation {
-            Some(Confirmation::No) => {
+            Some(Confirm::No) => {
                 stage_all = false;
             }
             None => return Err(Error::OperationTimeout.into()),
@@ -346,7 +345,7 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
         tx.send(Event::Thinking("Generating commit message variants...".into()).into())
             .await?;
 
-        let messages = Messages::new()
+        let mut messages = Messages::new()
             .system(vec![cfg.llm.commit_prompt().into()])
             .user(vec![
                 format!(
@@ -354,7 +353,7 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
                 )
                 .into(),
             ])
-            .wrap();
+            ;
 
         #[derive(Deserialize, Schema)]
         struct CommitVariants {
@@ -366,7 +365,7 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
 
         let mut response = Completions::try_from(cfg.llm.diff_options())?
             .schema(CommitVariants::schema())
-            .send(messages)
+            .send(&mut messages)
             .await?;
 
         let mut json_str = String::new();
@@ -382,9 +381,9 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
         let format_quote = |text: &str| format!("```text\n{text}\n```\n</br>");
 
         let select_options = vec![
+            "🔄 Regenerate options...".to_string(),
             format!("Short:\n{}", format_quote(&variants.short_message)),
             format!("Detailed:\n{}", format_quote(&variants.detailed_message)),
-            "🔄 Regenerate options...".to_string(),
         ];
 
         match Dialog::select(
@@ -395,19 +394,12 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
         )
         .await?
         {
-            Some(Some(idx)) => {
-                if idx == 2 {
-                    continue;
-                }
-
-                let chosen = if idx == 0 {
-                    variants.short_message
-                } else {
-                    variants.detailed_message
-                };
-
-                break chosen.trim().to_string();
-            }
+            Some(Some(idx)) => match idx {
+                0 => continue,
+                1 => break variants.short_message.trim().to_string(),
+                2 => break variants.detailed_message.trim().to_string(),
+                _ => unreachable!(),
+            },
             Some(None) => {
                 return Ok(CommitFlowResult::Cancelled(
                     "Commit operation was cancelled by the user.".to_string(),
