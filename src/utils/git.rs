@@ -6,17 +6,14 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-async fn run_script(tx: &Sender<Bytes>, cmd: String) -> Result<CommandResult> {
-    match Dialog::confirmed_script(tx, cmd.clone(), Duration::from_secs(120)).await? {
-        Some(res) => Ok(res),
-        None => Err(Error::OperationTimeout.into()),
-    }
-}
-
 async fn run_git(tx: &Sender<Bytes>, path: &Path, git_args: &str) -> Result<CommandResult> {
     let dir_q = shell_quote(&path.to_string_lossy());
     let cmd = format!("cd {dir_q} && git {git_args}");
-    run_script(tx, cmd).await
+
+    match Dialog::confirmed_script(tx, cmd, Duration::from_secs(120)).await? {
+        Some(res) => Ok(res),
+        None => Err(Error::OperationTimeout.into()),
+    }
 }
 
 /// Checks whether `path` is inside a git working tree (including subdirectories).
