@@ -9,7 +9,12 @@
 
 ## Overview
 
-**Osy Forge** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing local projects management (git diff, commit, etc.) over lightning-fast IPC.
+**Osy Forge** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing local projects management (git diff, commit, branch switching, release, project scanning, etc.) over lightning-fast IPC.
+
+### Skills
+
+* **git** — `diff`, `commit`, `push`, `tag`, `release` (offers to add a remote if missing, sets upstream when needed), `branch` (switch / create).
+* **fluor** — `scan`: fast project scanner (cargo topology + tree-sitter skeleton + `cargo check`/`clippy` diagnostics + heuristics). Respects `.gitignore`. Writes `docs/fluor/structure.md`, `syntax.md`, `analysis.md` (crate metadata, skeleton with compact call lists, grouped compiler diagnostics, unused dependencies and source files). Rust only for now. No resident language server is used (RAM), all file access goes through client-side scripts.
 
 ---
 
@@ -35,7 +40,7 @@ git clone https://github.com/fuderis/osy-forge.git forge
 
 ```bash
 cd ..
-make install-agent name=forge
+make install-agent forge
 ```
 
 or install all agents located in the `agents/` folder at once:

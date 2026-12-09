@@ -15,18 +15,17 @@
 
 [package]
 name = "osy-forge"
-description = "A developer agent. Provides tools for write applications and working with Git."
-version = "0.5.1"
+description = "Development tools and project management agent."
+version = "0.5.2"
 edition = "2024"
 
 [dependencies]
 osy-share.workspace = true
 osy-skill.workspace = true
 
-macron.workspace = true
-atoman.workspace = true
-
 tokio.workspace = true
+atoman.workspace = true
+macron.workspace = true
 rigging.workspace = true
 pearce.workspace = true
 anylm.workspace = true
@@ -36,3 +35,6 @@ serde_json.workspace = true
 chrono.workspace = true
 regex.workspace = true
 rand.workspace = true
+
+# tree-sitter = "0.26"
+# tree-sitter-rust = "0.24"

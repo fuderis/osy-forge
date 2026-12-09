@@ -129,17 +129,20 @@ pub async fn execute_git_commit(
 }
 
 /// Pushes current HEAD to `remote` / `branch` (defaults to `origin` / `main`).
+/// With `set_upstream` the local branch also starts tracking `remote/branch` (`git push -u`).
 pub async fn execute_git_push(
     tx: &Sender<Bytes>,
     path: &Path,
     remote: &str,
     branch: &str,
+    set_upstream: bool,
 ) -> Result<String> {
     ensure_git_repo(tx, path).await?;
 
     let remote_q = shell_quote(remote);
     let refspec_q = shell_quote(&format!("HEAD:{branch}"));
-    let res = run_git(tx, path, &format!("push {remote_q} {refspec_q}")).await?;
+    let flag = if set_upstream { "-u " } else { "" };
+    let res = run_git(tx, path, &format!("push {flag}{remote_q} {refspec_q}")).await?;
     if !res.success {
         return Err(Error::Custom(format!("Git push failed: {}", res.stderr)).into());
     }
@@ -208,4 +211,185 @@ pub async fn git_tag_exists(tx: &Sender<Bytes>, path: &Path, tag: &str) -> Resul
     }
 
     Ok(!existing.stdout.trim().is_empty())
+}
+
+/// Lists configured remotes (`git remote`).
+pub async fn git_remotes(tx: &Sender<Bytes>, path: &Path) -> Result<Vec<String>> {
+    ensure_git_repo(tx, path).await?;
+
+    let res = run_git(tx, path, "remote").await?;
+    if !res.success {
+        return Err(Error::Custom(format!("Git remote lookup failed: {}", res.stderr)).into());
+    }
+
+    Ok(res
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// Adds a remote (`git remote add <name> <url>`).
+pub async fn execute_git_remote_add(
+    tx: &Sender<Bytes>,
+    path: &Path,
+    name: &str,
+    url: &str,
+) -> Result<()> {
+    ensure_git_repo(tx, path).await?;
+
+    let res = run_git(
+        tx,
+        path,
+        &format!("remote add {} {}", shell_quote(name), shell_quote(url)),
+    )
+    .await?;
+    if !res.success {
+        return Err(Error::Custom(format!("Git remote add failed: {}", res.stderr)).into());
+    }
+
+    Ok(())
+}
+
+/// Checks whether the current branch already has an upstream configured.
+pub async fn git_has_upstream(tx: &Sender<Bytes>, path: &Path) -> Result<bool> {
+    ensure_git_repo(tx, path).await?;
+
+    let res = run_git(
+        tx,
+        path,
+        "rev-parse --abbrev-ref --symbolic-full-name '@{u}'",
+    )
+    .await?;
+    Ok(res.success && !res.stdout.trim().is_empty())
+}
+
+/// Returns the current branch name (`None` on a detached HEAD).
+pub async fn current_branch(tx: &Sender<Bytes>, path: &Path) -> Result<Option<String>> {
+    ensure_git_repo(tx, path).await?;
+
+    let res = run_git(tx, path, "branch --show-current").await?;
+    if !res.success {
+        return Err(Error::Custom(format!("Git branch lookup failed: {}", res.stderr)).into());
+    }
+
+    let name = res.stdout.trim();
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
+/// Lists local branches.
+pub async fn list_local_branches(tx: &Sender<Bytes>, path: &Path) -> Result<Vec<String>> {
+    ensure_git_repo(tx, path).await?;
+
+    let res = run_git(
+        tx,
+        path,
+        "for-each-ref --format='%(refname:short)' refs/heads",
+    )
+    .await?;
+    if !res.success {
+        return Err(Error::Custom(format!("Git branch list failed: {}", res.stderr)).into());
+    }
+
+    Ok(res
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// Lists remote branches as `(remote, branch)` pairs (without `<remote>/HEAD`).
+pub async fn list_remote_branches(
+    tx: &Sender<Bytes>,
+    path: &Path,
+) -> Result<Vec<(String, String)>> {
+    ensure_git_repo(tx, path).await?;
+
+    let res = run_git(
+        tx,
+        path,
+        "for-each-ref --format='%(refname:short)' refs/remotes",
+    )
+    .await?;
+    if !res.success {
+        return Err(Error::Custom(format!("Git remote branch list failed: {}", res.stderr)).into());
+    }
+
+    Ok(res
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.split_once('/'))
+        .filter(|(_, b)| !b.is_empty() && *b != "HEAD")
+        .map(|(r, b)| (r.to_string(), b.to_string()))
+        .collect())
+}
+
+/// Validates a branch name with `git check-ref-format --branch`.
+pub async fn is_valid_branch_name(tx: &Sender<Bytes>, path: &Path, name: &str) -> Result<bool> {
+    ensure_git_repo(tx, path).await?;
+
+    let res = run_git(
+        tx,
+        path,
+        &format!("check-ref-format --branch {}", shell_quote(name)),
+    )
+    .await?;
+    Ok(res.success)
+}
+
+/// How to perform a branch switch.
+pub enum SwitchMode<'a> {
+    /// Switch to an existing local branch.
+    Existing,
+    /// Create a new branch from the current HEAD and switch to it.
+    Create,
+    /// Create a local branch tracking `<remote>/<name>` and switch to it.
+    TrackRemote(&'a str),
+}
+
+/// Switches to the branch `name`.
+pub async fn execute_git_switch(
+    tx: &Sender<Bytes>,
+    path: &Path,
+    name: &str,
+    mode: SwitchMode<'_>,
+) -> Result<String> {
+    ensure_git_repo(tx, path).await?;
+
+    let name_q = shell_quote(name);
+    let args = match mode {
+        SwitchMode::Existing => format!("switch {name_q}"),
+        SwitchMode::Create => format!("switch -c {name_q}"),
+        SwitchMode::TrackRemote(remote) => {
+            let start_q = shell_quote(&format!("{remote}/{name}"));
+            format!("switch -c {name_q} --track {start_q}")
+        }
+    };
+
+    let res = run_git(tx, path, &args).await?;
+    if !res.success {
+        let hint = if res.stderr.contains("would be overwritten") {
+            "\n\nCommit or stash your local changes first."
+        } else {
+            ""
+        };
+        return Err(Error::Custom(format!(
+            "Git switch failed: {}{hint}",
+            res.stderr.trim()
+        ))
+        .into());
+    }
+
+    // git prints "Switched to ..." to stderr
+    let out = [res.stdout.trim(), res.stderr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(out)
 }

@@ -52,11 +52,22 @@ pub struct ReleaseAction {
     pub version: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Schema)]
+pub struct BranchAction {
+    /// Optional target repository directory path. Defaults to current working path if omitted.
+    pub path: Option<String>,
+    /// Branch to switch to. If omitted, the user picks one from a list of local and remote branches.
+    pub name: Option<String>,
+    /// Create the branch from the current HEAD if it does not exist. If omitted, the user is asked.
+    pub create: Option<bool>,
+}
+
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Result<()> {
     let ToolQuery {
         current_path,
         payload,
+        ..
     } = query;
 
     let target_path = resolve_target_path(payload.path, current_path)?;
@@ -109,6 +120,7 @@ pub async fn handle_commit(tx: Sender<Bytes>, query: ToolQuery<CommitAction>) ->
     let ToolQuery {
         current_path,
         payload,
+        ..
     } = query;
 
     let target_path = resolve_target_path(payload.path, current_path)?;
@@ -131,6 +143,7 @@ pub async fn handle_push(tx: Sender<Bytes>, query: ToolQuery<PushAction>) -> Res
     let ToolQuery {
         current_path,
         payload,
+        ..
     } = query;
 
     let target_path = resolve_target_path(payload.path, current_path)?;
@@ -150,7 +163,7 @@ pub async fn handle_push(tx: Sender<Bytes>, query: ToolQuery<PushAction>) -> Res
     tx.send(Event::Thinking(format!("Pushing `{branch}` to `{remote}`...")).into())
         .await?;
 
-    let output = utils::execute_git_push(&tx, &target_path, remote, branch).await?;
+    let output = utils::execute_git_push(&tx, &target_path, remote, branch, false).await?;
     info!(
         "Pushed `{branch}` to `{remote}` in `{}`",
         target_path.display()
@@ -171,6 +184,7 @@ pub async fn handle_tag(tx: Sender<Bytes>, query: ToolQuery<TagAction>) -> Resul
     let ToolQuery {
         current_path,
         payload,
+        ..
     } = query;
 
     let target_path = resolve_target_path(payload.path, current_path)?;
@@ -214,6 +228,7 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
     let ToolQuery {
         current_path,
         payload,
+        ..
     } = query;
 
     let target_path = resolve_target_path(payload.path, current_path)?;
@@ -227,6 +242,22 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
     utils::ensure_git_repo(&tx, &target_path).await?;
 
     let mut report_sections = Vec::new();
+
+    // A remote is required for the release: check it first, so nothing is half-done on cancel.
+    tx.send(Event::Thinking("Checking git remote...".into()).into())
+        .await?;
+    let remote = match ensure_remote(&tx, &target_path).await? {
+        RemoteResolution::Ready { name, added } => {
+            if let Some(msg) = added {
+                report_sections.push(msg);
+            }
+            name
+        }
+        RemoteResolution::Cancelled(reason) => {
+            tx.send(Event::Answer(reason).into()).await?;
+            return Ok(());
+        }
+    };
 
     tx.send(Event::Thinking("Checking working tree status...".into()).into())
         .await?;
@@ -252,13 +283,22 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
 
     let tag = normalize_tag(&version);
 
-    tx.send(Event::Thinking(format!("Pushing `{branch}` to `origin`...")).into())
+    // The branch has no upstream yet (e.g. the remote was just added): push with `-u`.
+    let set_upstream = !utils::git_has_upstream(&tx, &target_path).await?;
+
+    tx.send(Event::Thinking(format!("Pushing `{branch}` to `{remote}`...")).into())
         .await?;
-    let push_out = utils::execute_git_push(&tx, &target_path, "origin", branch).await?;
-    report_sections.push(if push_out.is_empty() {
-        format!("Pushed branch `{branch}` to `origin`.")
+    let push_out =
+        utils::execute_git_push(&tx, &target_path, &remote, branch, set_upstream).await?;
+    let upstream_note = if set_upstream {
+        " (upstream tracking configured)"
     } else {
-        format!("Pushed branch `{branch}` to `origin`:\n\n```\n{push_out}\n```")
+        ""
+    };
+    report_sections.push(if push_out.is_empty() {
+        format!("Pushed branch `{branch}` to `{remote}`{upstream_note}.")
+    } else {
+        format!("Pushed branch `{branch}` to `{remote}`{upstream_note}:\n\n```\n{push_out}\n```")
     });
 
     tx.send(Event::Thinking(format!("Checking tag `{tag}` and pushing release...")).into())
@@ -274,8 +314,14 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
         ));
     } else {
         let tag_msg = format!("Release {tag}");
-        let tag_status =
-            utils::execute_git_tag(&tx, &target_path, &tag, Some(&tag_msg), Some("origin")).await?;
+        let tag_status = utils::execute_git_tag(
+            &tx,
+            &target_path,
+            &tag,
+            Some(&tag_msg),
+            Some(remote.as_str()),
+        )
+        .await?;
         report_sections.push(format!("{tag_status} (version `{version}` from {source})."));
 
         info!(
@@ -289,12 +335,280 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
     Ok(())
 }
 
+#[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
+pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) -> Result<()> {
+    let ToolQuery {
+        current_path,
+        payload,
+        ..
+    } = query;
+
+    let target_path = resolve_target_path(payload.path, current_path)?;
+    utils::ensure_git_repo(&tx, &target_path).await?;
+
+    tx.send(Event::Thinking("Reading branches...".into()).into())
+        .await?;
+    let current = utils::current_branch(&tx, &target_path).await?;
+    let locals = utils::list_local_branches(&tx, &target_path).await?;
+    let remotes = utils::list_remote_branches(&tx, &target_path).await?;
+
+    // remote-only branches (no local branch with the same name)
+    let remote_only: Vec<&(String, String)> = {
+        let mut seen = HashSet::new();
+        remotes
+            .iter()
+            .filter(|(_, b)| !locals.contains(b) && seen.insert(b.clone()))
+            .collect()
+    };
+
+    let mut create = payload.create;
+
+    // 1. target branch: explicit or chosen from the list
+    let name = match payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(n) => n.to_string(),
+        None => {
+            let mut options = vec!["➕ Create a new branch...".to_string()];
+            options.extend(locals.iter().map(|b| {
+                if current.as_deref() == Some(b.as_str()) {
+                    format!("**{b}** (current)")
+                } else {
+                    b.clone()
+                }
+            }));
+            options.extend(
+                remote_only
+                    .iter()
+                    .map(|(r, b)| format!("{b} (remote: `{r}/{b}`)")),
+            );
+
+            match Dialog::select(
+                &tx,
+                "Switch to branch:".to_string(),
+                options,
+                Duration::from_secs(120),
+            )
+            .await?
+            {
+                Some(Some(0)) => {
+                    let Some(n) = Dialog::prompt(
+                        &tx,
+                        "Enter the new branch name:".to_string(),
+                        Some("feature/my-branch".to_string()),
+                        None,
+                        Duration::from_secs(120),
+                    )
+                    .await?
+                    else {
+                        return Err(Error::OperationTimeout.into());
+                    };
+                    let n = n.trim().to_string();
+                    if n.is_empty() {
+                        tx.send(
+                            Event::Answer("Branch switch was cancelled by the user.".into()).into(),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    create = Some(true);
+                    n
+                }
+                Some(Some(idx)) if idx <= locals.len() => locals[idx - 1].clone(),
+                Some(Some(idx)) => remote_only[idx - 1 - locals.len()].1.clone(),
+                Some(None) => {
+                    tx.send(
+                        Event::Answer("Branch switch was cancelled by the user.".into()).into(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                None => return Err(Error::OperationTimeout.into()),
+            }
+        }
+    };
+
+    if !utils::is_valid_branch_name(&tx, &target_path, &name).await? {
+        return Err(Error::Custom(format!("`{name}` is not a valid git branch name.")).into());
+    }
+
+    if current.as_deref() == Some(name.as_str()) {
+        tx.send(Event::Answer(format!("Already on branch `{name}`.")).into())
+            .await?;
+        return Ok(());
+    }
+
+    // 2. how to switch: local / remote tracking / create
+    let remote_of = remote_only
+        .iter()
+        .find(|(_, b)| *b == name)
+        .map(|(r, _)| r.clone());
+
+    let mode = if locals.contains(&name) {
+        utils::SwitchMode::Existing
+    } else if let Some(r) = remote_of.as_deref() {
+        utils::SwitchMode::TrackRemote(r)
+    } else {
+        match create {
+            Some(true) => utils::SwitchMode::Create,
+            Some(false) => {
+                return Err(Error::Custom(format!("Branch `{name}` does not exist.")).into());
+            }
+            None => {
+                let base = current.as_deref().unwrap_or("the current HEAD");
+                let answer = Dialog::confirm(
+                    &tx,
+                    format!("Branch `{name}` does not exist. Create it from `{base}`?"),
+                    Some(Confirm::No),
+                    Duration::from_secs(120),
+                )
+                .await?;
+                match answer {
+                    Some(Confirm::No) => {
+                        tx.send(
+                            Event::Answer("Branch switch was cancelled by the user.".into()).into(),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    None => return Err(Error::OperationTimeout.into()),
+                    _ => utils::SwitchMode::Create,
+                }
+            }
+        }
+    };
+
+    tx.send(Event::Thinking(format!("Switching to `{name}`...")).into())
+        .await?;
+    let output = utils::execute_git_switch(&tx, &target_path, &name, mode).await?;
+    info!("Switched to branch `{name}` in `{}`", target_path.display());
+
+    let msg = if output.is_empty() {
+        format!("Switched to branch `{name}`.")
+    } else {
+        format!("Switched to branch `{name}`:\n\n```\n{output}\n```")
+    };
+    tx.send(Event::Answer(msg).into()).await?;
+    Ok(())
+}
+
+enum RemoteResolution {
+    Ready {
+        name: String,
+        /// Report line if the remote was added during this call.
+        added: Option<String>,
+    },
+    Cancelled(String),
+}
+
+/// Turns user input like `fuderis/osy-forge` into `https://github.com/fuderis/osy-forge.git`.
+/// Full URLs (`https://...`, `ssh://...`, `git@host:...`) are kept as is.
+fn normalize_remote_url(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if s.contains("://") || s.starts_with("git@") {
+        return Some(s.to_string());
+    }
+
+    let path = s.trim_matches('/');
+    let path = path.strip_prefix("github.com/").unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() != 2 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(format!("https://github.com/{path}.git"))
+}
+
+/// Returns the remote to use; if the repository has none, offers to add `origin`.
+async fn ensure_remote(tx: &Sender<Bytes>, target_path: &Path) -> Result<RemoteResolution> {
+    let remotes = utils::git_remotes(tx, target_path).await?;
+    if !remotes.is_empty() {
+        let name = if remotes.iter().any(|r| r == "origin") {
+            "origin".to_string()
+        } else {
+            remotes[0].clone()
+        };
+        return Ok(RemoteResolution::Ready { name, added: None });
+    }
+
+    let answer = Dialog::confirm(
+        tx,
+        "This repository has no git remote. Add one now?".to_string(),
+        None,
+        Duration::from_secs(120),
+    )
+    .await?;
+    match answer {
+        Some(Confirm::No) => {
+            return Ok(RemoteResolution::Cancelled(
+                "Release cancelled: the repository has no git remote.".to_string(),
+            ));
+        }
+        None => return Err(Error::OperationTimeout.into()),
+        _ => {}
+    }
+
+    for _ in 0..3 {
+        let Some(input) = Dialog::prompt(
+            tx,
+            "Enter the repository path (e.g. `fuderis/osy-forge`). `https://github.com/` is added automatically; a full URL also works:".to_string(),
+            Some("fuderis/osy-forge".to_string()),
+            None,
+            Duration::from_secs(180),
+        )
+        .await?
+        else {
+            return Err(Error::OperationTimeout.into());
+        };
+
+        if input.trim().is_empty() {
+            return Ok(RemoteResolution::Cancelled(
+                "Release cancelled: no repository path was provided.".to_string(),
+            ));
+        }
+
+        match normalize_remote_url(&input) {
+            Some(url) => {
+                utils::execute_git_remote_add(tx, target_path, "origin", &url).await?;
+                info!("Added remote `origin` -> {url}");
+                return Ok(RemoteResolution::Ready {
+                    name: "origin".to_string(),
+                    added: Some(format!("Added remote `origin`: `{url}`.")),
+                });
+            }
+            None => {
+                tx.send(
+                    Event::Thinking(
+                        "Invalid repository path, expected `owner/repo` or a full URL.".into(),
+                    )
+                    .into(),
+                )
+                .await?;
+            }
+        }
+    }
+
+    Ok(RemoteResolution::Cancelled(
+        "Release cancelled: could not get a valid repository path.".to_string(),
+    ))
+}
+
 enum CommitFlowResult {
     Committed(String),
     Cancelled(String),
 }
 
-fn resolve_target_path(path: Option<String>, current_path: Option<PathBuf>) -> Result<PathBuf> {
+pub(crate) fn resolve_target_path(
+    path: Option<String>,
+    current_path: Option<PathBuf>,
+) -> Result<PathBuf> {
     match path.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(p) => Ok(PathBuf::from(p)),
         None => current_path
@@ -468,5 +782,42 @@ async fn pick_release_version(
                 .into(),
         )
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_remote_url;
+
+    #[test]
+    fn remote_url_normalization() {
+        let gh = |p: &str| Some(format!("https://github.com/{p}.git"));
+        assert_eq!(
+            normalize_remote_url("fuderis/osy-forge"),
+            gh("fuderis/osy-forge")
+        );
+        assert_eq!(
+            normalize_remote_url("/fuderis/osy-forge/"),
+            gh("fuderis/osy-forge")
+        );
+        assert_eq!(
+            normalize_remote_url("fuderis/osy-forge.git"),
+            gh("fuderis/osy-forge")
+        );
+        assert_eq!(
+            normalize_remote_url("github.com/fuderis/osy-forge"),
+            gh("fuderis/osy-forge")
+        );
+        assert_eq!(
+            normalize_remote_url("https://github.com/fuderis/osy-forge"),
+            Some("https://github.com/fuderis/osy-forge".into())
+        );
+        assert_eq!(
+            normalize_remote_url("git@github.com:fuderis/osy-forge.git"),
+            Some("git@github.com:fuderis/osy-forge.git".into())
+        );
+        assert_eq!(normalize_remote_url("just-a-name"), None);
+        assert_eq!(normalize_remote_url("a b/c"), None);
+        assert_eq!(normalize_remote_url(""), None);
     }
 }
