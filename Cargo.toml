@@ -16,11 +16,12 @@
 [package]
 name = "osy-forge"
 description = "Development tools and project management agent."
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
 osy-share.workspace = true
+osy-event.workspace = true
 osy-skill.workspace = true
 
 tokio.workspace = true

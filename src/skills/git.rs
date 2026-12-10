@@ -72,12 +72,10 @@ pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Res
 
     let target_path = resolve_target_path(payload.path, current_path)?;
 
-    tx.send(Event::Thinking("Checking git repository and diff...".into()).into())
-        .await?;
+    event!(Thinking("Checking git repository and diff..."))?;
     let diff = utils::get_git_diff(&tx, &target_path, false).await?;
 
-    tx.send(Event::Thinking("Analyzing diff via LLM...".into()).into())
-        .await?;
+    event!(Thinking("Analyzing diff via LLM..."))?;
 
     let cfg = Config::get();
     let mut messages = Messages::new()
@@ -111,7 +109,7 @@ pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Res
         "Git diff successfully analyzed for path `{}`",
         target_path.display()
     );
-    tx.send(Event::Answer(analysis.summary).into()).await?;
+    event!(Answer(analysis.summary))?;
     Ok(())
 }
 
@@ -128,10 +126,10 @@ pub async fn handle_commit(tx: Sender<Bytes>, query: ToolQuery<CommitAction>) ->
     match run_commit_flow(&tx, &target_path).await? {
         CommitFlowResult::Committed(msg) => {
             info!("Git commit executed in `{}`", target_path.display());
-            tx.send(Event::Answer(msg).into()).await?;
+            event!(Answer(msg))?;
         }
         CommitFlowResult::Cancelled(reason) => {
-            tx.send(Event::Answer(reason).into()).await?;
+            event!(Answer(reason))?;
         }
     }
 
@@ -160,8 +158,7 @@ pub async fn handle_push(tx: Sender<Bytes>, query: ToolQuery<PushAction>) -> Res
         .filter(|s| !s.is_empty())
         .unwrap_or("origin");
 
-    tx.send(Event::Thinking(format!("Pushing `{branch}` to `{remote}`...")).into())
-        .await?;
+    event!(Thinking("Pushing `{branch}` to `{remote}`..."))?;
 
     let output = utils::execute_git_push(&tx, &target_path, remote, branch, false).await?;
     info!(
@@ -175,7 +172,7 @@ pub async fn handle_push(tx: Sender<Bytes>, query: ToolQuery<PushAction>) -> Res
         format!("Pushed `{branch}` to `{remote}`:\n\n```\n{output}\n```")
     };
 
-    tx.send(Event::Answer(msg).into()).await?;
+    event!(Answer(msg))?;
     Ok(())
 }
 
@@ -190,8 +187,7 @@ pub async fn handle_tag(tx: Sender<Bytes>, query: ToolQuery<TagAction>) -> Resul
     let target_path = resolve_target_path(payload.path, current_path)?;
     let should_push = payload.push.unwrap_or(true);
 
-    tx.send(Event::Thinking("Resolving tag name...".into()).into())
-        .await?;
+    event!(Thinking("Resolving tag name..."))?;
 
     let tag = match payload
         .tag
@@ -212,14 +208,13 @@ pub async fn handle_tag(tx: Sender<Bytes>, query: ToolQuery<TagAction>) -> Resul
         }
     };
 
-    tx.send(Event::Thinking(format!("Creating tag `{tag}`...")).into())
-        .await?;
+    event!(Thinking("Creating tag `{tag}`..."))?;
     let remote = should_push.then_some("origin");
     let status =
         utils::execute_git_tag(&tx, &target_path, &tag, payload.message.as_deref(), remote).await?;
 
     info!("Tag `{tag}` processed in `{}`", target_path.display());
-    tx.send(Event::Answer(format!("{status}.")).into()).await?;
+    event!(Answer("{status}."))?;
     Ok(())
 }
 
@@ -244,8 +239,7 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
     let mut report_sections = Vec::new();
 
     // A remote is required for the release: check it first, so nothing is half-done on cancel.
-    tx.send(Event::Thinking("Checking git remote...".into()).into())
-        .await?;
+    event!(Thinking("Checking git remote..."))?;
     let remote = match ensure_remote(&tx, &target_path).await? {
         RemoteResolution::Ready { name, added } => {
             if let Some(msg) = added {
@@ -254,30 +248,27 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
             name
         }
         RemoteResolution::Cancelled(reason) => {
-            tx.send(Event::Answer(reason).into()).await?;
+            event!(Answer(reason))?;
             return Ok(());
         }
     };
 
-    tx.send(Event::Thinking("Checking working tree status...".into()).into())
-        .await?;
+    event!(Thinking("Checking working tree status..."))?;
     if utils::has_uncommitted_changes(&tx, &target_path).await? {
         match run_commit_flow(&tx, &target_path).await? {
             CommitFlowResult::Committed(commit_msg) => report_sections.push(commit_msg),
             CommitFlowResult::Cancelled(reason) => {
-                tx.send(Event::Answer(reason).into()).await?;
+                event!(Answer(reason))?;
                 return Ok(());
             }
         }
     }
 
-    tx.send(Event::Thinking("Resolving release version...".into()).into())
-        .await?;
+    event!(Thinking("Resolving release version..."))?;
     let Some((version, source)) =
         pick_release_version(&tx, &target_path, payload.version.as_deref()).await?
     else {
-        tx.send(Event::Answer("Release cancelled during crate selection.".to_string()).into())
-            .await?;
+        event!(Answer("Release cancelled during crate selection."))?;
         return Ok(());
     };
 
@@ -286,8 +277,7 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
     // The branch has no upstream yet (e.g. the remote was just added): push with `-u`.
     let set_upstream = !utils::git_has_upstream(&tx, &target_path).await?;
 
-    tx.send(Event::Thinking(format!("Pushing `{branch}` to `{remote}`...")).into())
-        .await?;
+    event!(Thinking("Pushing `{branch}` to `{remote}`..."))?;
     let push_out =
         utils::execute_git_push(&tx, &target_path, &remote, branch, set_upstream).await?;
     let upstream_note = if set_upstream {
@@ -301,8 +291,7 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
         format!("Pushed branch `{branch}` to `{remote}`{upstream_note}:\n\n```\n{push_out}\n```")
     });
 
-    tx.send(Event::Thinking(format!("Checking tag `{tag}` and pushing release...")).into())
-        .await?;
+    event!(Thinking("Checking tag `{tag}` and pushing release..."))?;
 
     if utils::git_tag_exists(&tx, &target_path, &tag).await? {
         info!(
@@ -330,8 +319,7 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
         );
     }
 
-    tx.send(Event::Answer(report_sections.join("\n\n")).into())
-        .await?;
+    event!(Answer(report_sections.join("\n\n")))?;
     Ok(())
 }
 
@@ -346,8 +334,7 @@ pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) ->
     let target_path = resolve_target_path(payload.path, current_path)?;
     utils::ensure_git_repo(&tx, &target_path).await?;
 
-    tx.send(Event::Thinking("Reading branches...".into()).into())
-        .await?;
+    event!(Thinking("Reading branches..."))?;
     let current = utils::current_branch(&tx, &target_path).await?;
     let locals = utils::list_local_branches(&tx, &target_path).await?;
     let remotes = utils::list_remote_branches(&tx, &target_path).await?;
@@ -386,23 +373,19 @@ pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) ->
                     .map(|(r, b)| format!("{b} (remote: `{r}/{b}`)")),
             );
 
-            match Dialog::select(
-                &tx,
-                "Switch to branch:".to_string(),
-                options,
-                Duration::from_secs(120),
-            )
-            .await?
-            {
+            match event!(
+                Dialog::select("Switch to branch:".to_string(), options),
+                120
+            )? {
                 Some(Some(0)) => {
-                    let Some(n) = Dialog::prompt(
-                        &tx,
-                        "Enter the new branch name:".to_string(),
-                        Some("feature/my-branch".to_string()),
-                        None,
-                        Duration::from_secs(120),
-                    )
-                    .await?
+                    let Some::<String>(n) = event!(
+                        Dialog::prompt(
+                            "Enter the new branch name:".to_string(),
+                            Some("feature/my-branch".to_string()),
+                            None
+                        ),
+                        Duration::from_secs(120)
+                    )?
                     else {
                         return Err(Error::OperationTimeout.into());
                     };
@@ -436,8 +419,7 @@ pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) ->
     }
 
     if current.as_deref() == Some(name.as_str()) {
-        tx.send(Event::Answer(format!("Already on branch `{name}`.")).into())
-            .await?;
+        event!(Answer("Already on branch `{name}`."))?;
         return Ok(());
     }
 
@@ -459,13 +441,13 @@ pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) ->
             }
             None => {
                 let base = current.as_deref().unwrap_or("the current HEAD");
-                let answer = Dialog::confirm(
-                    &tx,
-                    format!("Branch `{name}` does not exist. Create it from `{base}`?"),
-                    Some(Confirm::No),
-                    Duration::from_secs(120),
-                )
-                .await?;
+                let answer = event!(
+                    Dialog::confirm(
+                        format!("Branch `{name}` does not exist. Create it from `{base}`?"),
+                        Some(Confirm::No)
+                    ),
+                    120
+                )?;
                 match answer {
                     Some(Confirm::No) => {
                         tx.send(
@@ -481,17 +463,17 @@ pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) ->
         }
     };
 
-    tx.send(Event::Thinking(format!("Switching to `{name}`...")).into())
-        .await?;
+    event!(Thinking("Switching to `{name}`..."))?;
+
     let output = utils::execute_git_switch(&tx, &target_path, &name, mode).await?;
     info!("Switched to branch `{name}` in `{}`", target_path.display());
 
-    let msg = if output.is_empty() {
-        format!("Switched to branch `{name}`.")
+    if output.is_empty() {
+        event!(Answer("Switched to branch `{name}`."))?
     } else {
-        format!("Switched to branch `{name}`:\n\n```\n{output}\n```")
+        event!(Answer("Switched to branch `{name}`:\n\n```\n{output}\n```"))?
     };
-    tx.send(Event::Answer(msg).into()).await?;
+
     Ok(())
 }
 
@@ -538,13 +520,13 @@ async fn ensure_remote(tx: &Sender<Bytes>, target_path: &Path) -> Result<RemoteR
         return Ok(RemoteResolution::Ready { name, added: None });
     }
 
-    let answer = Dialog::confirm(
-        tx,
-        "This repository has no git remote. Add one now?".to_string(),
-        None,
-        Duration::from_secs(120),
-    )
-    .await?;
+    let answer = event!(
+        Dialog::confirm(
+            "This repository has no git remote. Add one now?".to_string(),
+            None
+        ),
+        120
+    )?;
     match answer {
         Some(Confirm::No) => {
             return Ok(RemoteResolution::Cancelled(
@@ -556,14 +538,14 @@ async fn ensure_remote(tx: &Sender<Bytes>, target_path: &Path) -> Result<RemoteR
     }
 
     for _ in 0..3 {
-        let Some(input) = Dialog::prompt(
-            tx,
-            "Enter the repository path (e.g. `fuderis/osy-forge`). `https://github.com/` is added automatically; a full URL also works:".to_string(),
-            Some("fuderis/osy-forge".to_string()),
-            None,
-            Duration::from_secs(180),
-        )
-        .await?
+        let Some::<String>(input) = event!(
+            Dialog::prompt(
+                "Enter the repository path (e.g. `fuderis/osy-forge`). `https://github.com/` is added automatically; a full URL also works:".to_string(),
+                Some("fuderis/osy-forge".to_string()),
+                None
+            ),
+            180
+        )?
         else {
             return Err(Error::OperationTimeout.into());
         };
@@ -627,19 +609,18 @@ fn normalize_tag(raw: &str) -> String {
 }
 
 async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<CommitFlowResult> {
-    tx.send(Event::Thinking("Checking git status and changes...".into()).into())
-        .await?;
+    event!(Thinking("Checking git status and changes..."))?;
     utils::ensure_git_repo(tx, target_path).await?;
 
     let mut stage_all = false;
     if utils::has_unstaged_changes(tx, target_path).await? {
-        let confirmation = Dialog::confirm(
-            tx,
-            "There are unstaged or untracked changes not added via `git add`. Include them in the commit?".to_string(),
-            Some(Confirm::No),
-            Duration::from_secs(120),
-        )
-        .await?;
+        let confirmation = event!(
+            Dialog::confirm(
+                "There are unstaged or untracked changes not added via `git add`. Include them in the commit?".to_string(),
+                Some(Confirm::No)
+            ),
+            120
+        )?;
 
         match confirmation {
             Some(Confirm::No) => {
@@ -656,8 +637,7 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
     let cfg = Config::get();
 
     let selected_msg = loop {
-        tx.send(Event::Thinking("Generating commit message variants...".into()).into())
-            .await?;
+        event!(Thinking("Generating commit message variants..."))?;
 
         let mut messages = Messages::new()
             .system(vec![cfg.llm.commit_prompt().into()])
@@ -700,14 +680,13 @@ async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<Commi
             format!("Detailed:\n{}", format_quote(&variants.detailed_message)),
         ];
 
-        match Dialog::select(
-            tx,
-            "Choose a commit message variant:".to_string(),
-            select_options,
-            Duration::from_secs(120),
-        )
-        .await?
-        {
+        match event!(
+            Dialog::select(
+                "Choose a commit message variant:".to_string(),
+                select_options
+            ),
+            120
+        )? {
             Some(Some(idx)) => match idx {
                 0 => continue,
                 1 => break variants.short_message.trim().to_string(),
@@ -760,15 +739,11 @@ async fn pick_release_version(
                 })
                 .collect();
 
-            match Dialog::select(
-                tx,
-                "Select crate to release version from:".to_string(),
-                options,
-                Duration::from_secs(120),
-            )
-            .await?
-            {
-                Some(Some(idx)) => {
+            match event!(
+                Dialog::select("Select crate to release version from:".to_string(), options),
+                120
+            )? {
+                Some(Some::<usize>(idx)) => {
                     let chosen = &crates[idx];
                     let source = format!("`{}` ({})", chosen.manifest_path.display(), chosen.name);
                     Ok(Some((chosen.version.clone(), source)))

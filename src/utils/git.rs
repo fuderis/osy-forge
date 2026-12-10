@@ -10,7 +10,7 @@ async fn run_git(tx: &Sender<Bytes>, path: &Path, git_args: &str) -> Result<Comm
     let dir_q = shell_quote(&path.to_string_lossy());
     let cmd = format!("cd {dir_q} && git {git_args}");
 
-    match Dialog::confirmed_script(tx, cmd, Duration::from_secs(120)).await? {
+    match event!(Dialog::silent_script(Shell, cmd), 120)? {
         Some(res) => Ok(res),
         None => Err(Error::OperationTimeout.into()),
     }
@@ -378,11 +378,9 @@ pub async fn execute_git_switch(
         } else {
             ""
         };
-        return Err(Error::Custom(format!(
-            "Git switch failed: {}{hint}",
-            res.stderr.trim()
-        ))
-        .into());
+        return Err(
+            Error::Custom(format!("Git switch failed: {}{hint}", res.stderr.trim())).into(),
+        );
     }
 
     // git prints "Switched to ..." to stderr
