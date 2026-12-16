@@ -1,3 +1,5 @@
+//! Agent skills module.
+
 pub mod forge;
 pub mod git;
 

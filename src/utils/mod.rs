@@ -1,3 +1,5 @@
+//! Helper methods module.
+
 pub mod git;
 pub use git::*;
 
