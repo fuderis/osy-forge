@@ -9,12 +9,27 @@
 
 ## Overview
 
-**Osy Forge** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing local projects management (git diff, commit, branch switching, release, project scanning, etc.) over lightning-fast IPC.
+**Osy Forge** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing local projects management (git, release, project scanning, analysis, build, tests, backup) over lightning-fast IPC.
 
 ### Skills
 
-* **git** — `diff`, `commit`, `push`, `tag`, `release` (offers to add a remote if missing, sets upstream when needed), `branch` (switch / create).
-* **fluor** — `scan`: fast project scanner (cargo topology + tree-sitter skeleton + `cargo check`/`clippy` diagnostics + heuristics). Respects `.gitignore`. Writes `docs/fluor/structure.md`, `syntax.md`, `analysis.md` (crate metadata, skeleton with compact call lists, grouped compiler diagnostics, unused dependencies and source files). Rust only for now. No resident language server is used (RAM), all file access goes through client-side scripts.
+* **git** — Git commands, each one a tool of its own (`osy git <tool>`):
+  * `diff` — AI summary of the current changes.
+  * `commit` — LLM-written commit message variants: pick one, ask for a correction ("redo it like this ..."), or regenerate (Esc also regenerates).
+  * `push` — a branch to a remote (`main` and `origin` by default).
+  * `tag` — a version tag (given, or from `Cargo.toml`), optionally pushed.
+  * `branch` — switch to a branch, create it, or pick one from a list of local and remote branches.
+* **forge** — project tools for Rust (full support) and other languages (build / test), plus the release (`osy forge <tool>`):
+  * `scan` — architecture: cargo workspace (crates, versions of their dependencies, features, targets) and a file tree with the first line of the `//!` comment of every Rust file. Written to `docs/forge/architecture.md`.
+  * `pretty` — `cargo check` / `clippy` diagnostics, unused files, modules and dependencies, files over 700 lines, `unwrap` / `panic!` / `dbg!` hot spots, marker comments (`TODO`, `FIXME`, `HACK`, `XXX`, `TEMP`, `DEBUG`, with line numbers), identical and empty files. Written to `docs/forge/improvements.md`.
+  * `backup` — `<project>-<datetime>.zip` of the project files (without `target` and everything from `.gitignore`) into `dest` (`~/Backups` by default).
+  * `build` — profile (`debug` / `release` / custom), `features`, `all_features`, `no_default_features`, `workspace`, `package` (by default the main crate of a multi-crate workspace: the one with `src/` in the project root), `target`, extra `args`; Rust, Node, Go, Python, Maven, Gradle, .NET, CMake, Make, Zig, Swift.
+  * `test` — all tests or one by name (a file in `tests/` or a function filter), with the features required in `Cargo.toml`; an example with the same name in `examples/` runs after the test, or alone if there is no such test.
+  * `release` — remote (GitHub or GitLab; offers to add one) and version first, then all tests, then a `--release` build of the whole project; only if both pass the changes are committed, the branch is pushed (upstream is set when needed) and the version tag is created and pushed.
+
+  `analyze`, `test` and `build` work relative to the current directory: inside `myproject/crates/sub` they cover that crate only, not the whole `myproject/` workspace.
+
+  Everything is `.gitignore`-aware. The agent never touches the file system or spawns processes itself: all of it goes through client-side scripts. The logic lives in dependency-free modules covered by the tests in `tests/`.
 
 ---
 
