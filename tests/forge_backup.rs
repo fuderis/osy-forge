@@ -2,12 +2,10 @@
 //! temporary directory (when `zip` or `python3` is available on the machine).
 #![allow(dead_code)]
 
-#[path = "../src/forge/backup.rs"]
-mod backup;
 #[path = "../src/forge/lang.rs"]
 mod lang;
 
-use backup::{dest_expr, human_size, parse_output, safe_name, script};
+use lang::{dest_expr, human_size, parse_output, safe_name, backup_script};
 use std::{fs, path::PathBuf, process::Command};
 
 fn has(tool: &str) -> bool {
@@ -70,7 +68,7 @@ fn the_script_is_valid_shell() {
         "dir with space/b.rs".to_string(),
         "it's.txt".to_string(),
     ];
-    let s = script("\"$HOME\"/'Backups'", "proj", &files);
+    let s = backup_script("\"$HOME\"/'Backups'", "proj", &files);
     let out = Command::new("sh")
         .arg("-n")
         .arg("-c")
@@ -87,7 +85,7 @@ fn the_script_is_valid_shell() {
 #[test]
 fn a_file_named_like_the_delimiter_does_not_break_the_list() {
     let files = vec!["FORGE_LIST_END".to_string(), "x.rs".to_string()];
-    let s = script("'/tmp'", "p", &files);
+    let s = backup_script("'/tmp'", "p", &files);
     assert!(
         s.contains("<<'FORGE_LIST_ENDX'"),
         "the delimiter must be extended"
@@ -121,7 +119,7 @@ fn creates_the_archive_with_a_top_level_directory() {
         "with space/it's here.txt".to_string(),
     ];
     let dest_sh = dest_expr(dest.to_str().unwrap()).unwrap();
-    let s = script(&dest_sh, "my-project", &files);
+    let s = backup_script(&dest_sh, "my-project", &files);
 
     let out = Command::new("sh")
         .arg("-c")

@@ -1,12 +1,12 @@
 use crate::{
     forge::{
-        self, OUT_DIR, backup, cargo, check,
+        self, OUT_DIR,
         diag::Findings,
-        docs, io,
+        io,
         lang::{self, BuildOpts},
-        release, run,
+        project, run, source,
         stats::{self, FileStat},
-        tree, unused,
+        unused,
     },
     prelude::*,
     utils::resolve_target_path,
@@ -210,14 +210,14 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
         ".gitignore",
     ];
     let mut described = 0usize;
-    let tree_files: Vec<tree::TreeFile> = snap
+    let tree_files: Vec<source::TreeFile> = snap
         .files
         .iter()
         .filter(|f| !skip.contains(&f.path.rsplit('/').next().unwrap_or(&f.path)))
         .map(|f| {
-            let doc = heads.get(&f.path).and_then(|t| docs::module_doc(t));
+            let doc = heads.get(&f.path).and_then(|t| source::module_doc(t));
             described += doc.is_some() as usize;
-            tree::TreeFile {
+            source::TreeFile {
                 path: f.path.clone(),
                 doc,
             }
@@ -237,7 +237,7 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
 
     if let Some(ws) = &ws {
         md.push_str("\n## Cargo workspace\n\n");
-        md.push_str(&cargo::render(ws, 60));
+        md.push_str(&project::render_workspace(ws, 60));
     }
 
     md.push_str("\n## File tree\n\n");
@@ -245,10 +245,10 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
         "Descriptions are the first lines of the `//!` comments ({described} of {} Rust files have one).\n\n```text\n",
         rs_files.len()
     ));
-    md.push_str(&tree::render(
+    md.push_str(&source::render_tree(
         &name,
         &tree_files,
-        &tree::TreeOptions::default(),
+        &source::TreeOptions::default(),
     ));
     md.push_str("```\n");
 
@@ -256,7 +256,7 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
         "Writing the report to `{OUT_DIR}/architecture.md`..."
     ))?;
     let file = format!("{OUT_DIR}/architecture.md");
-    io::write_file(&tx, &root, &file, &md).await?;
+    io::write_file(&tx, &root, &file, &forge::with_notice("scan", &md)).await?;
     info!("Project scanned: `{}`", root.display());
 
     let answer = clip_answer(&md, &file);
@@ -298,14 +298,15 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
     }
 
     event!(Thinking("Counting lines of source files..."))?;
+    // the files of `tests/` are not checked: unwrap, panic and the like are normal there
     let code_paths: Vec<String> = snap
         .files
         .iter()
-        .filter(|f| stats::is_code_file(&f.path))
+        .filter(|f| stats::is_code_file(&f.path) && !stats::is_test_path(&f.path))
         .map(|f| f.path.clone())
         .collect();
     let lines = io::count_lines(&tx, &root, &code_paths).await?;
-    let stat_files: Vec<FileStat> = lines
+    let mut stat_files: Vec<FileStat> = lines
         .iter()
         .map(|(p, n)| FileStat {
             path: p.clone(),
@@ -316,7 +317,6 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
     let mut report = stats::Report {
         project: forge::project_name(&root),
         files_total: snap.files.len(),
-        large: stats::large_files(&stat_files, stats::LARGE_FILE_LINES),
         ..Default::default()
     };
     report.empty_files = snap
@@ -326,7 +326,7 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
         .map(|f| f.path.clone())
         .filter(|p| {
             let n = p.rsplit('/').next().unwrap_or(p);
-            !n.starts_with('.') && n != "__init__.py"
+            !n.starts_with('.') && n != "__init__.py" && !stats::is_test_path(p)
         })
         .collect();
 
@@ -340,6 +340,9 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
         .cloned()
         .collect();
     report.rust_files = rs_entries.len();
+
+    // sources of the Rust files (filled below, only when there is a cargo workspace)
+    let mut texts: HashMap<String, String> = HashMap::new();
 
     match &ws {
         Some(ws) => {
@@ -355,11 +358,11 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
                 .iter()
                 .filter(|f| !readable_set.contains(f.path.as_str()))
                 .map(|f| f.path.clone())
+                .filter(|p| !stats::is_test_path(p))
                 .collect();
 
             let batches = io::plan_batches(&readable);
             let total = batches.len().max(1);
-            let mut texts: HashMap<String, String> = HashMap::new();
             for (i, batch) in batches.into_iter().enumerate() {
                 let n = i + 1;
                 event!(Thinking("Reading Rust sources, batch {n}/{total}..."))?;
@@ -386,22 +389,35 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
                 ));
             }
 
+            // the limit of lines counts the code only: doc comments and inline tests are left out
+            for f in &mut stat_files {
+                if let Some(text) = texts.get(&f.path) {
+                    f.lines = stats::code_lines(text);
+                }
+            }
+
             let mut hints = BTreeMap::new();
             let mut undocumented = Vec::new();
             for (path, text) in &texts {
+                if stats::is_test_path(path) {
+                    continue;
+                }
                 let h = stats::code_hints(text);
                 if !h.is_empty() {
                     hints.insert(path.clone(), h);
                 }
-                if !text.trim().is_empty() && docs::module_doc(text).is_none() {
+                if !text.trim().is_empty() && source::module_doc(text).is_none() {
                     undocumented.push(path.clone());
                 }
             }
             undocumented.sort();
             report.hints = hints;
             report.undocumented = undocumented;
-            let pairs: Vec<(String, &str)> =
-                texts.iter().map(|(p, t)| (p.clone(), t.as_str())).collect();
+            let pairs: Vec<(String, &str)> = texts
+                .iter()
+                .filter(|(p, _)| !stats::is_test_path(p))
+                .map(|(p, t)| (p.clone(), t.as_str()))
+                .collect();
             report.duplicates = stats::duplicates(&pairs, 10);
 
             // ---- compiler ----
@@ -411,7 +427,7 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
                     "Running `cargo {cmd}` (this can take a while on a cold build)..."
                 ))?;
                 report.compiler_label = format!("cargo {cmd}");
-                report.findings = check::run_compiler(&tx, &root, clippy, ws).await?;
+                report.findings = run::run_compiler(&tx, &root, clippy, ws).await?;
             } else {
                 report.compiler_label = "off".into();
                 report.findings =
@@ -426,10 +442,14 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
         }
     }
 
-    event!(Thinking("Writing the report to `{OUT_DIR}/analysis.md`..."))?;
+    report.large = stats::large_files(&stat_files, stats::LARGE_FILE_LINES);
+
+    event!(Thinking(
+        "Writing the report to `{OUT_DIR}/improvements.md`..."
+    ))?;
     let md = stats::render(&report, max);
     let file = format!("{OUT_DIR}/improvements.md");
-    io::write_file(&tx, &root, &file, &md).await?;
+    io::write_file(&tx, &root, &file, &forge::with_notice("pretty", &md)).await?;
     info!("Project analyzed: `{}`", root.display());
 
     let answer = clip_answer(&md, &file);
@@ -448,7 +468,7 @@ pub async fn handle_backup(tx: Sender<Bytes>, query: ToolQuery<BackupAction>) ->
     } = query;
     let root = resolve_target_path(payload.path, current_path)?;
     let dest = clean(payload.dest).unwrap_or_else(|| "~/Backups".to_string());
-    let dest_sh = backup::dest_expr(&dest).map_err(Error::Custom)?;
+    let dest_sh = lang::dest_expr(&dest).map_err(Error::Custom)?;
     if dest.starts_with('/') && Path::new(&dest).starts_with(&root) {
         return Err(Error::Custom(format!(
             "The destination `{dest}` is inside the project, the archive would end up in the next backups. Choose another directory."
@@ -482,12 +502,12 @@ pub async fn handle_backup(tx: Sender<Bytes>, query: ToolQuery<BackupAction>) ->
     }
     let count = files.len();
 
-    let name = backup::safe_name(&forge::project_name(&root));
+    let name = lang::safe_name(&forge::project_name(&root));
     event!(Thinking("Archiving {count} files into `{dest}`..."))?;
-    let script = backup::script(&dest_sh, &name, &files);
+    let script = lang::backup_script(&dest_sh, &name, &files);
 
     let res = io::sh_long(&tx, &root, &script).await?;
-    let Some((out_path, size)) = backup::parse_output(&res.stdout) else {
+    let Some((out_path, size)) = lang::parse_output(&res.stdout) else {
         let reason = res.stderr.trim();
         return Err(Error::Custom(format!(
             "The backup failed{}",
@@ -502,7 +522,7 @@ pub async fn handle_backup(tx: Sender<Bytes>, query: ToolQuery<BackupAction>) ->
     info!("Backup of `{}` created: `{out_path}`", root.display());
 
     let size = size
-        .map(backup::human_size)
+        .map(lang::human_size)
         .unwrap_or_else(|| "unknown size".into());
     let skipped = if snap.via_git {
         "files ignored by `.gitignore` and `target` are not included"
@@ -595,7 +615,7 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
     let version = clean(payload.version);
     let _guard = forge::guard(&root).await?;
 
-    let answer = release::release(&tx, &root, &branch, version.as_deref()).await?;
+    let answer = run::release(&tx, &root, &branch, version.as_deref()).await?;
 
     event!(Answer(answer))?;
     Ok(())

@@ -1,10 +1,10 @@
 //! Tests of the module graph: unused files and modules, missing modules, unused dependencies.
 #![allow(dead_code)]
 
-#[path = "../src/forge/cargo.rs"]
-mod cargo;
-#[path = "../src/forge/lexer.rs"]
-mod lexer;
+#[path = "../src/forge/project.rs"]
+mod project;
+#[path = "../src/forge/source.rs"]
+mod source;
 #[path = "../src/forge/unused.rs"]
 mod unused;
 
@@ -154,7 +154,7 @@ fn crate_roots_only() {
 
 // ---------- the whole analysis ----------
 
-fn workspace() -> cargo::Workspace {
+fn workspace() -> project::Workspace {
     let json = r#"{
       "workspace_root": "/p",
       "workspace_members": ["a 0.1.0 (x)"],
@@ -176,7 +176,7 @@ fn workspace() -> cargo::Workspace {
         "features": {}
       }]
     }"#;
-    cargo::parse_metadata(json, Path::new("/p")).unwrap()
+    project::parse_metadata(json, Path::new("/p")).unwrap()
 }
 
 #[test]

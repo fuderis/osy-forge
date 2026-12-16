@@ -1,10 +1,10 @@
 //! Tests of the comment / literal stripper.
 #![allow(dead_code)]
 
-#[path = "../src/forge/lexer.rs"]
-mod lexer;
+#[path = "../src/forge/source.rs"]
+mod source;
 
-use lexer::strip;
+use source::strip;
 
 #[test]
 fn line_and_block_comments_are_blanked() {

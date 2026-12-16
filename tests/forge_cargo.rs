@@ -1,10 +1,10 @@
 //! Tests of the `cargo metadata` parser and of the workspace rendering.
 #![allow(dead_code)]
 
-#[path = "../src/forge/cargo.rs"]
-mod cargo;
+#[path = "../src/forge/project.rs"]
+mod project;
 
-use cargo::{parse_metadata, rel_to, render};
+use project::{parse_metadata, rel_to, render_workspace as render};
 use std::path::Path;
 
 pub const METADATA: &str = r#"{

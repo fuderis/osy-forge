@@ -41,7 +41,7 @@ pub enum SkillKind {
     )]
     #[tool(
         name = "pretty",
-        description = "Analyzes the project for errors and warnings, unused files, modules and dependencies, unwrap/panic/dbg!/TODO hot spots, identical and empty files."
+        description = "Analyzes the project for errors and warnings, unused files, modules and dependencies, too long files and functions, unwrap/panic/dbg!/unsafe/TODO hot spots with line numbers, identical and empty files. Files of `tests/` and inline tests are not checked."
     )]
     #[tool(
         name = "backup",

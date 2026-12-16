@@ -8,8 +8,8 @@
 //! Everything is text-based (comments are stripped by the lexer) and therefore heuristic.
 
 use super::{
-    cargo::{DepInfo, TargetInfo, Workspace},
-    lexer,
+    project::{DepInfo, TargetInfo, Workspace},
+    source,
 };
 use regex::Regex;
 use std::{
@@ -159,8 +159,8 @@ static EXTERN_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub fn scan_mods(source: &str) -> Scan {
     // structure from the text without literals, `#[path]` values from the text with them;
     // both have the same byte offsets
-    let blank = lexer::strip(source, true);
-    let keep = lexer::strip(source, false);
+    let blank = source::strip(source, true);
+    let keep = source::strip(source, false);
 
     let mut delims: HashMap<usize, (String, u8, Option<String>)> = HashMap::new();
     for c in MOD_RE.captures_iter(&blank) {
@@ -240,7 +240,7 @@ pub fn resolve_mod(
 
 /// Crate roots used in the code: `a::b` -> `a` (but not the `b` of `a::b::c`).
 pub fn crate_refs(source: &str) -> BTreeSet<String> {
-    let code = lexer::strip(source, false);
+    let code = source::strip(source, false);
     let bytes = code.as_bytes();
     let mut out = BTreeSet::new();
 

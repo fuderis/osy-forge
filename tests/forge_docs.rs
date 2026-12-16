@@ -1,10 +1,10 @@
 //! Tests of the module description (`//!`) reader.
 #![allow(dead_code)]
 
-#[path = "../src/forge/docs.rs"]
-mod docs;
+#[path = "../src/forge/source.rs"]
+mod source;
 
-use docs::module_doc;
+use source::module_doc;
 
 #[test]
 fn first_line_of_the_module_comment() {

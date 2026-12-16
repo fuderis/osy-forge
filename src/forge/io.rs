@@ -2,8 +2,7 @@
 //! through the agent's Script event (`Dialog::silent_script`), the agent itself touches nothing.
 
 use super::{
-    cargo::{self, Workspace},
-    ignore::{IgnoreRules, is_hard_excluded, is_vcs_or_build},
+    project::{self, IgnoreRules, Workspace, is_hard_excluded, is_vcs_or_build},
     lang::{self, Logged, shell_quote},
 };
 use crate::prelude::*;
@@ -451,5 +450,5 @@ pub async fn cargo_metadata(tx: &Sender<Bytes>, root: &Path) -> Result<Workspace
     if !res.success {
         return Err(Error::Custom(format!("cargo metadata failed: {}", res.stderr.trim())).into());
     }
-    cargo::parse_metadata(&res.stdout, root).map_err(|e| Error::Custom(e).into())
+    project::parse_metadata(&res.stdout, root).map_err(|e| Error::Custom(e).into())
 }

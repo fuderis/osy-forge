@@ -1,29 +1,30 @@
 //! The `forge` skill: architecture scan, analysis, backup, build, tests and release.
 //!
-//! The modules without a dependency on the agent runtime (`backup`, `cargo`, `diag`, `docs`, `ignore`,
-//! `lang`, `lexer`, `stats`, `testplan`, `tree`, `unused`) hold the logic and are covered
-//! by the tests in `tests/`. The others work with the client machine through scripts (the agent
-//! never touches the file system or spawns processes itself): `io` (files, cargo), `check` (compiler diagnostics), `run` (build
-//! and tests), `release` (uses the git flows of `crate::git`).
+//! The modules without a dependency on the agent runtime (`project`, `source`, `lang`, `diag`,
+//! `testplan`, `stats`, `unused`) hold the logic and are covered by the tests in `tests/`. The
+//! others work with the client machine through scripts (the agent never touches the file system or
+//! spawns processes itself): `io` (files, cargo) and `run` (build, tests, compiler diagnostics and
+//! the release, which uses the git flows of `crate::git`).
+//!
+//! Modules:
+//!   * `project`: the cargo workspace and the `.gitignore` matcher;
+//!   * `source`: the lexer, the module descriptions (`//!`) and the file tree;
+//!   * `lang`: languages, the build / test / backup scripts;
+//!   * `testplan`: which tests and examples to run;
+//!   * `diag`, `stats`, `unused`: the parts of the `pretty` report.
 
-pub mod backup;
-pub mod cargo;
-pub mod check;
 pub mod diag;
-pub mod docs;
-pub mod ignore;
 pub mod io;
 pub mod lang;
-pub mod lexer;
-pub mod release;
+pub mod project;
 pub mod run;
+pub mod source;
 pub mod stats;
 pub mod testplan;
-pub mod tree;
 pub mod unused;
 
 use crate::prelude::*;
-use cargo::Workspace;
+use project::Workspace;
 use std::sync::OnceLock;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
@@ -129,4 +130,13 @@ pub fn project_name(root: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "project".to_string())
+}
+
+/// The text of a generated report for its file: a note on top says that the file is written by the
+/// skill and is overwritten by the next run (the Answer gets the report without it).
+pub fn with_notice(tool: &str, md: &str) -> String {
+    format!(
+        "> This file is generated automatically by the `forge` skill (`{tool}` tool). \
+         Do not edit it by hand: the next `{tool}` run overwrites it.\n\n{md}"
+    )
 }

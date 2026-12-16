@@ -1,10 +1,10 @@
 //! Tests of the `.gitignore` matcher and the hard-excluded directories of the `forge` skill.
 #![allow(dead_code)]
 
-#[path = "../src/forge/ignore.rs"]
-mod ignore;
+#[path = "../src/forge/project.rs"]
+mod project;
 
-use ignore::{IgnoreRules, is_hard_excluded, is_vcs_or_build};
+use project::{IgnoreRules, is_hard_excluded, is_vcs_or_build};
 
 #[test]
 fn anchored_dir() {

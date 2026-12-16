@@ -1,10 +1,10 @@
 //! Tests of the file tree renderer.
 #![allow(dead_code)]
 
-#[path = "../src/forge/tree.rs"]
-mod tree;
+#[path = "../src/forge/source.rs"]
+mod source;
 
-use tree::{TreeFile, TreeOptions, render};
+use source::{TreeFile, TreeOptions, render_tree as render};
 
 fn f(path: &str, doc: Option<&str>) -> TreeFile {
     TreeFile {

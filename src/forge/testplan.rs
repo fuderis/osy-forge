@@ -10,7 +10,7 @@
 //!   * features: those that the user asked for plus the `required-features` of the targets.
 
 use super::{
-    cargo::{PackageInfo, TargetInfo, Workspace},
+    project::{PackageInfo, TargetInfo, Workspace},
     lang::{BuildOpts, Profile, q},
 };
 use regex::Regex;

@@ -1,8 +1,8 @@
 //! Tests of the Rust test planning: tests by name, examples, required features, summary parsing.
 #![allow(dead_code)]
 
-#[path = "../src/forge/cargo.rs"]
-mod cargo;
+#[path = "../src/forge/project.rs"]
+mod project;
 #[path = "../src/forge/lang.rs"]
 mod lang;
 #[path = "../src/forge/testplan.rs"]
@@ -25,11 +25,11 @@ fn package(name: &str, dir: &str, targets: &[String], features: &str) -> String 
     )
 }
 
-fn workspace(packages: &[String]) -> cargo::Workspace {
+fn workspace(packages: &[String]) -> project::Workspace {
     workspace_at(packages, "/p")
 }
 
-fn workspace_at(packages: &[String], root: &str) -> cargo::Workspace {
+fn workspace_at(packages: &[String], root: &str) -> project::Workspace {
     let members: Vec<String> = (0..packages.len()).map(|_| String::new()).collect();
     let _ = members;
     let ids: Vec<String> = packages
@@ -44,10 +44,10 @@ fn workspace_at(packages: &[String], root: &str) -> cargo::Workspace {
         ids.join(","),
         packages.join(",")
     );
-    cargo::parse_metadata(&json, Path::new(root)).unwrap()
+    project::parse_metadata(&json, Path::new(root)).unwrap()
 }
 
-fn two_packages() -> cargo::Workspace {
+fn two_packages() -> project::Workspace {
     workspace(&[
         package(
             "core",
@@ -70,7 +70,7 @@ fn two_packages() -> cargo::Workspace {
     ])
 }
 
-fn one_package() -> cargo::Workspace {
+fn one_package() -> project::Workspace {
     workspace(&[package(
         "solo",
         ".",

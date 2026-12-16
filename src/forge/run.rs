@@ -1,13 +1,28 @@
-//! Running the project's build and tests on the client machine. Shared by the `build`, `test`
-//! and `release` tools: each returns an `Outcome` with the full report (for the user), the
-//! verdict and a short summary (for a release that only needs to know that all went well).
+//! Everything the `forge` skill runs on the client machine: the build and the tests (shared by the
+//! `build`, `test` and `release` tools: each returns an `Outcome` with the full report for the user,
+//! the verdict and a short summary), the compiler diagnostics (`cargo check` / `cargo clippy`) and
+//! the release (checks first, git after).
 
 use super::{
+    diag::{self, Findings},
     io,
     lang::{self, BuildOpts, Lang, Logged},
+    project::Workspace,
     testplan,
 };
-use crate::prelude::*;
+use crate::{
+    git::{
+        commit::{self, RemoteResolution},
+        ops, refs,
+    },
+    prelude::*,
+    utils,
+};
+
+// ---------- build and tests ----------
+
+// and `release` tools: each returns an `Outcome` with the full report (for the user), the
+// verdict and a short summary (for a release that only needs to know that all went well).
 
 /// Lines of the output shown after a successful / failed command.
 const TAIL_OK: usize = 25;
@@ -382,4 +397,193 @@ async fn test_rust(
         ok,
         summary: line,
     })
+}
+
+// ---------- compiler diagnostics ----------
+
+/// `cargo check` / `cargo clippy` as a short-lived process on the client: over the whole workspace,
+/// or, when the project directory is only a part of it, over the packages of that part.
+pub async fn run_compiler(
+    tx: &Sender<Bytes>,
+    root: &Path,
+    clippy: bool,
+    ws: &Workspace,
+) -> Result<Findings> {
+    if ws.packages.is_empty() {
+        return Ok(Findings::skipped(
+            "There are no crates in this directory: nothing to check.",
+        ));
+    }
+    let sub = if clippy { "clippy" } else { "check" };
+    let clippy_guard = if clippy {
+        "cargo clippy --version >/dev/null 2>&1 || { echo 'clippy is not installed (rustup component add clippy)' >&2; exit 3; }\n"
+    } else {
+        ""
+    };
+    let scope = if ws.is_scoped() {
+        ws.package_flags()
+    } else {
+        let excl: String = ws
+            .ignored
+            .iter()
+            .map(|n| format!(" --exclude {}", lang::shell_quote(n)))
+            .collect();
+        format!(" --workspace{excl}")
+    };
+    let script = format!(
+        "command -v cargo >/dev/null 2>&1 || {{ echo 'cargo not found in PATH' >&2; exit 127; }}\n\
+         {clippy_guard}\
+         ERR=$(mktemp 2>/dev/null || echo \"/tmp/forge_err_$$\")\n\
+         NICE=''; command -v nice >/dev/null 2>&1 && NICE='nice -n 10'\n\
+         CARGO_TERM_COLOR=never $NICE cargo {sub}{scope} --all-targets --message-format=json-diagnostic-short 2>\"$ERR\" | grep '\"reason\":\"compiler-message\"' | head -n 3000\n\
+         echo '###STDERR'\n\
+         tail -n 15 \"$ERR\"\n\
+         rm -f \"$ERR\"\n\
+         exit 0"
+    );
+
+    let res = io::sh_long(tx, root, &script).await?;
+    if !res.success {
+        return Ok(Findings::skipped(&format!(
+            "`cargo {sub}` could not be started: {}",
+            res.stderr.trim()
+        )));
+    }
+
+    let (json, err) = res
+        .stdout
+        .split_once("###STDERR")
+        .unwrap_or((&res.stdout, ""));
+    let diagnostics = diag::parse_messages(json, root, &ws.root_path());
+    if diagnostics.is_empty() {
+        let errors: Vec<&str> = err.lines().filter(|l| l.starts_with("error")).collect();
+        if !errors.is_empty() {
+            return Ok(Findings::skipped(&format!(
+                "`cargo {sub}` produced no diagnostics: {}",
+                errors.join(" ")
+            )));
+        }
+    }
+    Ok(Findings {
+        ran: true,
+        note: None,
+        diagnostics,
+    })
+}
+
+// ---------- release ----------
+
+//
+// 1. the git remote (GitHub or GitLab; offered to be added if missing) and the version are
+// settled first, so every question to the user comes before the long work;
+// 2. all tests run, then the whole project is built with the release profile;
+// if either fails, nothing is committed or pushed;
+// 3. pending changes are committed (message written by the LLM, chosen by the user);
+// 4. the branch is pushed (upstream is set when needed) and the version tag is created and pushed.
+
+/// Runs the release and returns the report for the Answer.
+pub async fn release(
+    tx: &Sender<Bytes>,
+    root: &Path,
+    branch: &str,
+    version: Option<&str>,
+) -> Result<String> {
+    utils::ensure_git_repo(tx, root).await?;
+    let mut report: Vec<String> = Vec::new();
+
+    // ---- 1. remote and version ----
+    event!(Thinking("Checking git remote..."))?;
+    let remote = match commit::ensure_remote(tx, root).await? {
+        RemoteResolution::Ready { name, added } => {
+            report.extend(added);
+            name
+        }
+        RemoteResolution::Cancelled(reason) => return Ok(reason),
+    };
+
+    event!(Thinking("Resolving release version..."))?;
+    let Some((version, source)) = ops::pick_release_version(tx, root, version).await? else {
+        return Ok("Release cancelled during crate selection.".to_string());
+    };
+    let tag = refs::normalize_tag(&version);
+
+    // ---- 2. tests and the release build, before anything is committed ----
+    event!(Thinking("Looking for the build system..."))?;
+    let names = io::root_names(tx, root).await?;
+    let langs = lang::detect(&names);
+
+    if langs.is_empty() {
+        report.push(
+            "No build system detected: the tests and the release build were skipped.".to_string(),
+        );
+    } else {
+        event!(Thinking("Running all tests before the release..."))?;
+        let tests = test(tx, root, &names, &langs, None, &BuildOpts::default()).await?;
+        if !tests.ok {
+            return Ok(format!(
+                "Release aborted: the tests failed. Nothing was committed or pushed.\n\n{}",
+                tests.md
+            ));
+        }
+        report.push(tests.summary);
+
+        event!(Thinking(
+            "Building the whole project with the release profile..."
+        ))?;
+        let opts = BuildOpts {
+            profile: Some("release".to_string()),
+            workspace: true,
+            ..Default::default()
+        };
+        let built = build(tx, root, &names, &langs, &opts).await?;
+        if !built.ok {
+            return Ok(format!(
+                "Release aborted: the release build failed. Nothing was committed or pushed.\n\n{}",
+                built.md
+            ));
+        }
+        report.push(format!("Release build of all crates:\n{}", built.summary));
+    }
+
+    // ---- 3. commit ----
+    event!(Thinking("Checking working tree status..."))?;
+    if utils::has_uncommitted_changes(tx, root).await? {
+        report.push(commit::run_commit_flow(tx, root).await?);
+    }
+
+    // ---- 4. push and tag ----
+    // The branch has no upstream yet (e.g. the remote was just added): push with `-u`.
+    let set_upstream = !utils::git_has_upstream(tx, root).await?;
+
+    event!(Thinking("Pushing `{branch}` to `{remote}`..."))?;
+    let push_out = utils::execute_git_push(tx, root, &remote, branch, set_upstream).await?;
+    let upstream_note = if set_upstream {
+        " (upstream tracking configured)"
+    } else {
+        ""
+    };
+    report.push(if push_out.is_empty() {
+        format!("Pushed branch `{branch}` to `{remote}`{upstream_note}.")
+    } else {
+        format!("Pushed branch `{branch}` to `{remote}`{upstream_note}:\n\n```\n{push_out}\n```")
+    });
+
+    event!(Thinking("Checking tag `{tag}` and pushing release..."))?;
+    if utils::git_tag_exists(tx, root, &tag).await? {
+        info!(
+            "Tag `{tag}` already exists in `{}`, skipping tag creation",
+            root.display()
+        );
+        report.push(format!(
+            "Tag `{tag}` already exists (version `{version}` from {source}); skipped creating tag."
+        ));
+    } else {
+        let tag_msg = format!("Release {tag}");
+        let status =
+            utils::execute_git_tag(tx, root, &tag, Some(&tag_msg), Some(remote.as_str())).await?;
+        report.push(format!("{status} (version `{version}` from {source})."));
+        info!("Released `{tag}` on `{branch}` in `{}`", root.display());
+    }
+
+    Ok(report.join("\n\n"))
 }
