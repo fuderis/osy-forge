@@ -3,6 +3,7 @@
 use crate::prelude::*;
 
 use anylm::options::Options;
+use atoman::Config;
 
 const DIFF_PROMPT: &'static str = "\
 You are an expert code reviewer and system developer. Your task is to analyze the provided `git diff` and write a clear, highly concise summary of changes.
@@ -98,8 +99,7 @@ impl LLMOptions {
 }
 
 /// Agent configuration.
-#[atoman::config]
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, Config)]
 pub struct Config {
     pub llm: LLMOptions,
 }
