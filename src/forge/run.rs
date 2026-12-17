@@ -210,6 +210,11 @@ pub async fn test(
         let one = if l == Lang::Rust {
             test_rust(tx, root, name, opts).await?
         } else {
+            if l == Lang::Make && !make_has_target(tx, root, "test").await {
+                summary
+                    .push("Tests, Make: skipped (no `test` target in the Makefile).".to_string());
+                continue;
+            }
             let plan = lang::test_plan(l, name, opts, names);
             let label = l.label();
             let shown = display_cmd(&plan.script);
@@ -586,4 +591,18 @@ pub async fn release(
     }
 
     Ok(report.join("\n\n"))
+}
+
+/// `make test` has a target to run? (`make -n` prints the recipe without running it.)
+async fn make_has_target(tx: &Sender<Bytes>, root: &Path, target: &str) -> bool {
+    let t = lang::shell_quote(target);
+    let script = format!(
+        "make -n {t} 2>&1 | grep -qE \"No rule to make target|don't know how to make\" \
+         && echo NO_TARGET || echo HAS_TARGET\nexit 0"
+    );
+    match io::sh_long(tx, root, &script).await {
+        Ok(res) => !res.stdout.contains("NO_TARGET"),
+        // couldn't probe: run it and let the command report the problem itself
+        Err(_) => true,
+    }
 }

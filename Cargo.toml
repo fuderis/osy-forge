@@ -16,7 +16,7 @@
 [package]
 name = "osy-forge"
 description = "Development tools and project management agent."
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 
 [dependencies]
