@@ -24,14 +24,13 @@ pub mod testplan;
 pub mod unused;
 
 use crate::prelude::*;
+
 use project::Workspace;
 use std::sync::OnceLock;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 /// Heavy runs at the same time (each one may start cargo on the client).
 const MAX_CONCURRENT: usize = 2;
-/// Reports of the skill are written here, relative to the project root.
-pub const OUT_DIR: &str = "docs/forge";
 
 /// Holds the project (one heavy run per project at a time) and a slot of the global limiter.
 pub struct Guard {

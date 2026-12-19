@@ -2,7 +2,7 @@
 
 # Improvements of `forge`
 
-Files: 51 (47 Rust). Compiler errors: 0, warnings: 0. Unused files: 8, unused modules: 0, missing modules: 0, unused dependencies: 0, files over 800 lines: 0, functions over 400 lines: 0.
+Files: 45 (39 Rust). Compiler errors: 0, warnings: 0. Unused files: 0, unused modules: 0, missing modules: 0, unused dependencies: 0, files over 800 lines: 0, functions over 400 lines: 0.
 
 ## Compiler diagnostics (cargo check)
 
@@ -12,18 +12,7 @@ No diagnostics.
 
 ## Unused files and modules
 
-`.rs` files that no `mod` declaration reaches from any target (files starting with `_` are ignored).
-
-### Unused files (8)
-
-- `src/forge/backup.rs`
-- `src/forge/cargo.rs`
-- `src/forge/check.rs`
-- `src/forge/docs.rs`
-- `src/forge/ignore.rs`
-- `src/forge/lexer.rs`
-- `src/forge/release.rs`
-- `src/forge/tree.rs`
+None found.
 
 ## Unused dependencies (heuristic)
 

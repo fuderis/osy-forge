@@ -3,7 +3,6 @@
 
 #[path = "../src/forge/project.rs"]
 mod project;
-
 use project::{IgnoreRules, is_hard_excluded, is_vcs_or_build};
 
 #[test]
@@ -44,16 +43,16 @@ fn hard_excluded_dirs() {
     assert!(is_hard_excluded("crates/a/target/x"));
     assert!(is_hard_excluded(".git/config"));
     assert!(is_hard_excluded("web/node_modules/x/index.js"));
-    assert!(is_hard_excluded("docs/forge/improvements.md"));
-    assert!(is_hard_excluded("./docs/forge/architecture.md"));
+    assert!(is_hard_excluded("docs/forge/code-audit.md"));
+    assert!(is_hard_excluded("./docs/forge/project-tree.md"));
     assert!(!is_hard_excluded("docs/guide.md"));
     assert!(!is_hard_excluded("src/targets.rs"));
 }
 
 #[test]
 fn reports_are_excluded_from_analysis_but_not_from_backups() {
-    assert!(is_hard_excluded("docs/forge/architecture.md"));
-    assert!(!is_vcs_or_build("docs/forge/architecture.md"));
+    assert!(is_hard_excluded("docs/forge/project-tree.md"));
+    assert!(!is_vcs_or_build("docs/forge/project-tree.md"));
     assert!(is_vcs_or_build("crates/a/target/debug/x"));
     assert!(is_vcs_or_build(".git/HEAD"));
 }

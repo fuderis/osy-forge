@@ -1,7 +1,7 @@
 //! Text statistics and code-smell hints that need no compiler: big files and functions, leftovers
 //! (`dbg!`, `todo!`, TODO / TEMP / DEBUG comments), `unwrap` hot spots, `unsafe` without a
 //! `// SAFETY:` comment, duplicated and empty files, files without a module description. Every hint
-//! comes with its line numbers. Rendered into `improvements.md` together with the other findings.
+//! comes with its line numbers. Rendered into `code-audit.md` together with the other findings.
 //!
 //! Not checked: the `tests/` directories (unwrap and panic are normal there) and inline tests
 //! (`#[cfg(test)]` modules, `#[test]` functions): they are left out of the hints and of the line
@@ -286,8 +286,9 @@ pub fn code_lines(source: &str) -> usize {
         }
         if comment_only {
             let line_doc = (t.starts_with("///") && !t.starts_with("////")) || t.starts_with("//!");
-            let block_doc = (t.starts_with("/**") && !t.starts_with("/**/") && !t.starts_with("/***"))
-                || t.starts_with("/*!");
+            let block_doc =
+                (t.starts_with("/**") && !t.starts_with("/**/") && !t.starts_with("/***"))
+                    || t.starts_with("/*!");
             if line_doc {
                 continue;
             }
@@ -309,7 +310,12 @@ pub fn code_lines(source: &str) -> usize {
 pub fn long_functions(code: &str, limit: usize) -> Vec<LongFn> {
     let b = code.as_bytes();
     let mut starts = vec![0usize];
-    starts.extend(b.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i + 1));
+    starts.extend(
+        b.iter()
+            .enumerate()
+            .filter(|(_, c)| **c == b'\n')
+            .map(|(i, _)| i + 1),
+    );
     let line_at = |pos: usize| starts.partition_point(|s| *s <= pos);
 
     let mut out = Vec::new();
@@ -356,12 +362,18 @@ pub fn long_functions(code: &str, limit: usize) -> Vec<LongFn> {
             j += 1;
         }
         let Some(open) = body else { continue };
-        let Some(end) = item_end(b, open) else { continue };
+        let Some(end) = item_end(b, open) else {
+            continue;
+        };
 
         let first = line_at(name_start);
         let lines = line_at(end - 1) - first + 1;
         if lines > limit {
-            out.push(LongFn { name, line: first, lines });
+            out.push(LongFn {
+                name,
+                line: first,
+                lines,
+            });
         }
     }
     out
@@ -510,7 +522,11 @@ fn fmt_lines(lines: &[usize]) -> String {
 }
 
 /// `path`: count (lines), the files with the most hints first.
-fn top(hints: &BTreeMap<String, CodeHints>, pick: fn(&CodeHints) -> &Vec<usize>, min: usize) -> Vec<String> {
+fn top(
+    hints: &BTreeMap<String, CodeHints>,
+    pick: fn(&CodeHints) -> &Vec<usize>,
+    min: usize,
+) -> Vec<String> {
     let mut v: Vec<(&Vec<usize>, &String)> = hints
         .iter()
         .map(|(p, h)| (pick(h), p))
@@ -547,7 +563,11 @@ fn marker_items(hints: &BTreeMap<String, CodeHints>) -> Vec<String> {
             if h.todo_lines.len() > SHOWN_LINES {
                 lines.push("...".to_string());
             }
-            let label = if h.todo_lines.len() == 1 { "line" } else { "lines" };
+            let label = if h.todo_lines.len() == 1 {
+                "line"
+            } else {
+                "lines"
+            };
             format!(
                 "`{path}`: {} ({label} {})",
                 h.todo_lines.len(),
@@ -563,7 +583,12 @@ fn long_fn_items(hints: &BTreeMap<String, CodeHints>) -> Vec<String> {
         .iter()
         .flat_map(|(p, h)| h.long_fns.iter().map(move |f| (p, f)))
         .collect();
-    v.sort_by(|a, b| b.1.lines.cmp(&a.1.lines).then(a.0.cmp(b.0)).then(a.1.line.cmp(&b.1.line)));
+    v.sort_by(|a, b| {
+        b.1.lines
+            .cmp(&a.1.lines)
+            .then(a.0.cmp(b.0))
+            .then(a.1.line.cmp(&b.1.line))
+    });
     v.into_iter()
         .map(|(p, f)| format!("`{p}`: `{}` (line `{}`, {} lines)", f.name, f.line, f.lines))
         .collect()
@@ -683,7 +708,10 @@ pub fn render(r: &Report, max: usize) -> String {
     }
 
     // ---- large functions ----
-    let _ = writeln!(md, "## Large functions (more than {LARGE_FN_LINES} lines)\n");
+    let _ = writeln!(
+        md,
+        "## Large functions (more than {LARGE_FN_LINES} lines)\n"
+    );
     let fns = long_fn_items(&r.hints);
     if fns.is_empty() {
         let _ = writeln!(md, "None found.\n");
@@ -708,7 +736,10 @@ pub fn render(r: &Report, max: usize) -> String {
             "Panicking macros (`panic!`, `todo!`, `unimplemented!`)",
             top(&r.hints, |h| &h.panics, 1),
         ),
-        ("Leftover `dbg!` macros", top(&r.hints, |h| &h.dbg_macros, 1)),
+        (
+            "Leftover `dbg!` macros",
+            top(&r.hints, |h| &h.dbg_macros, 1),
+        ),
         (
             "Marker comments (TODO, FIXME, HACK, XXX, TEMP, DEBUG)",
             marker_items(&r.hints),

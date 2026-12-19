@@ -1,10 +1,11 @@
 use crate::{
     forge::{
-        self, OUT_DIR,
+        self,
         diag::Findings,
         io,
         lang::{self, BuildOpts},
-        project, run, source,
+        project::{self, OUT_DIR},
+        run, source,
         stats::{self, FileStat},
         unused,
     },
@@ -253,9 +254,9 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
     md.push_str("```\n");
 
     event!(Thinking(
-        "Writing the report to `{OUT_DIR}/architecture.md`..."
+        "Writing the report to `{OUT_DIR}/project-tree.md`..."
     ))?;
-    let file = format!("{OUT_DIR}/architecture.md");
+    let file = format!("{OUT_DIR}/project-tree.md");
     io::write_file(&tx, &root, &file, &forge::with_notice("scan", &md)).await?;
     info!("Project scanned: `{}`", root.display());
 
@@ -445,10 +446,10 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
     report.large = stats::large_files(&stat_files, stats::LARGE_FILE_LINES);
 
     event!(Thinking(
-        "Writing the report to `{OUT_DIR}/improvements.md`..."
+        "Writing the report to `{OUT_DIR}/code-audit.md`..."
     ))?;
     let md = stats::render(&report, max);
-    let file = format!("{OUT_DIR}/improvements.md");
+    let file = format!("{OUT_DIR}/code-audit.md");
     io::write_file(&tx, &root, &file, &forge::with_notice("pretty", &md)).await?;
     info!("Project analyzed: `{}`", root.display());
 

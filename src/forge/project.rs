@@ -1,5 +1,5 @@
 //! The project model: the cargo workspace (`cargo metadata` -> packages, targets, dependencies,
-//! features, rendered into `architecture.md`) and the own `.gitignore` matcher that decides which
+//! features, rendered into `project-tree.md`) and the own `.gitignore` matcher that decides which
 //! files belong to the project at all.
 
 use serde_json::Value;
@@ -8,6 +8,9 @@ use std::{
     fmt::Write,
     path::{Path, PathBuf},
 };
+
+/// Reports of the skill are written here, relative to the project root.
+pub const OUT_DIR: &str = "docs/forge";
 
 // ---------- cargo workspace ----------
 
@@ -297,7 +300,7 @@ fn cell(s: &str, max: usize) -> String {
     cut.replace('|', "\\|")
 }
 
-/// Renders the workspace section of `architecture.md`.
+/// Renders the workspace section of `project-tree.md`.
 pub fn render_workspace(ws: &Workspace, max_deps: usize) -> String {
     let mut md = String::new();
     let _ = writeln!(md, "{} package(s).\n", ws.packages.len());
@@ -583,7 +586,7 @@ pub fn is_vcs_or_build(path: &str) -> bool {
 /// Also leaves out `docs/forge/`: the reports of this very agent are not analysed
 /// (but they are part of a backup).
 pub fn is_hard_excluded(path: &str) -> bool {
-    path.trim_start_matches("./").starts_with("docs/forge/") || is_vcs_or_build(path)
+    path.trim_start_matches("./").starts_with(OUT_DIR) || is_vcs_or_build(path)
 }
 
 /// Glob with `*` (no `/`), `?` (no `/`) and `**` (anything, `**/` may match zero directories).
