@@ -31,34 +31,27 @@ pub async fn ensure_remote(tx: &Sender<Bytes>, target_path: &Path) -> Result<Rem
     }
 
     let answer = event!(
-        Dialog::confirm(
+        Confirm(
             "This repository has no git remote. Add one now?".to_string(),
-            None
+            Yes
         ),
         120
     )?;
-    match answer {
-        Some(Confirm::No) => {
-            return Ok(RemoteResolution::Cancelled(
-                "Release cancelled: the repository has no git remote.".to_string(),
-            ));
-        }
-        None => return Err(Error::OperationTimeout.into()),
-        _ => {}
+    if !answer.confirmed() {
+        return Ok(RemoteResolution::Cancelled(
+            "Release cancelled: the repository has no git remote.".to_string(),
+        ));
     }
 
     for _ in 0..3 {
-        let Some::<String>(input) = event!(
-            Dialog::prompt(
+        let input = event!(
+            Prompt(
                 "Enter the repository: `owner/repo` (GitHub), `gitlab:group/repo` (GitLab) or a full URL:".to_string(),
                 Some("fuderis/osy-forge".to_string()),
                 None
             ),
             180
-        )?
-        else {
-            return Err(Error::OperationTimeout.into());
-        };
+        )?;
 
         if input.trim().is_empty() {
             return Ok(RemoteResolution::Cancelled(
@@ -110,23 +103,13 @@ pub async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<S
 
     let mut stage_all = false;
     if utils::has_unstaged_changes(tx, target_path).await? {
-        let confirmation = event!(
-            Dialog::confirm(
+        stage_all = event!(
+            Confirm(
                 "There are unstaged or untracked changes not added via `git add`. Include them in the commit?".to_string(),
-                Some(Confirm::No)
+                No
             ),
             120
-        )?;
-
-        match confirmation {
-            Some(Confirm::No) => {
-                stage_all = false;
-            }
-            None => return Err(Error::OperationTimeout.into()),
-            _ => {
-                stage_all = true;
-            }
-        }
+        )?.confirmed();
     }
 
     let diff = utils::get_git_diff(tx, target_path, !stage_all).await?;
@@ -189,26 +172,23 @@ pub async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<S
         ];
 
         match event!(
-            Dialog::select(
+            Select(
                 "Choose a commit message variant:".to_string(),
                 select_options
             ),
             120
         )? {
-            Some(Some(0)) => break variants.short_message.trim().to_string(),
-            Some(Some(1)) => break variants.detailed_message.trim().to_string(),
-            Some(Some(2)) => {
-                let Some::<String>(request) = event!(
-                    Dialog::prompt(
+            Some(0) => break variants.short_message.trim().to_string(),
+            Some(1) => break variants.detailed_message.trim().to_string(),
+            Some(2) => {
+                let request = event!(
+                    Prompt(
                         "Describe how the commit message should be changed:".to_string(),
                         None,
                         None
                     ),
                     180
-                )?
-                else {
-                    return Err(Error::OperationTimeout.into());
-                };
+                )?;
 
                 // an empty request has nothing to apply: plain regeneration
                 let request = request.trim();
@@ -218,9 +198,8 @@ pub async fn run_commit_flow(tx: &Sender<Bytes>, target_path: &Path) -> Result<S
                     request: request.to_string(),
                 });
             }
-            // Esc: new variants from scratch
-            Some(Some(_)) | Some(None) => correction = None,
-            None => return Err(Error::OperationTimeout.into()),
+            // else new variants from scratch
+            _ => correction = None,
         }
     };
 

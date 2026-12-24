@@ -1,7 +1,7 @@
 //! The `forge` skill: architecture scan, analysis, backup, build, tests and release.
 //!
 //! The modules without a dependency on the agent runtime (`project`, `source`, `lang`, `diag`,
-//! `testplan`, `stats`, `unused`) hold the logic and are covered by the tests in `tests/`. The
+//! `testplan`, `stats`, `style`, `unused`) hold the logic and are covered by their inline tests. The
 //! others work with the client machine through scripts (the agent never touches the file system or
 //! spawns processes itself): `io` (files, cargo) and `run` (build, tests, compiler diagnostics and
 //! the release, which uses the git flows of `crate::git`).
@@ -11,7 +11,7 @@
 //!   * `source`: the lexer, the module descriptions (`//!`) and the file tree;
 //!   * `lang`: languages, the build / test / backup scripts;
 //!   * `testplan`: which tests and examples to run;
-//!   * `diag`, `stats`, `unused`: the parts of the `pretty` report.
+//!   * `diag`, `stats`, `style`, `unused`: the parts of the `check` report.
 
 pub mod diag;
 pub mod io;
@@ -20,6 +20,7 @@ pub mod project;
 pub mod run;
 pub mod source;
 pub mod stats;
+pub mod style;
 pub mod testplan;
 pub mod unused;
 

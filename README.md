@@ -20,16 +20,17 @@
   * `tag` — a version tag (given, or from `Cargo.toml`), optionally pushed.
   * `branch` — switch to a branch, create it, or pick one from a list of local and remote branches.
 * **forge** — project tools for Rust (full support) and other languages (build / test), plus the release (`osy forge <tool>`):
-  * `scan` — architecture: cargo workspace (crates, versions of their dependencies, features, targets) and a file tree with the first line of the `//!` comment of every Rust file. Written to `docs/forge/project-tree.m`.
-  * `pretty` — `cargo check` / `clippy` diagnostics, unused files, modules and dependencies, files over 800 lines of code (doc comments and inline tests are not counted), functions over 400 lines, `unwrap` / `panic!` / `dbg!` hot spots, `unsafe` without a `// SAFETY:` comment above it, marker comments (`TODO`, `FIXME`, `HACK`, `XXX`, `TEMP`, `DEBUG`), identical and empty files. Every hint comes with its line numbers (each one in backticks). The `tests/` directories and inline tests (`#[cfg(test)]`, `#[test]`) are not checked. Written to `docs/forge/code-audit.md`.
+  * `scan` — architecture: cargo workspace (crates, versions of their dependencies, features, targets) and a file tree with the first line of the `//!` comment of every Rust file. Written to `docs/forge/project-tree.md`.
+  * `check` — `cargo check` / `clippy` diagnostics, unused files, modules and dependencies, files over 1500 lines of code (doc comments and inline tests are not counted), functions over 350 lines, and the style rules:
+    * public structs, enums, unions, traits, type aliases, functions and struct fields need a doc comment (an empty `///` or `/// TODO` does not count);
+    * no `struct` / `enum` / `union` inside of `src/utils`;
+    * item order: imports, `type`, `const`, `static`, types (each followed by its `impl` blocks, trait impls below the inherent ones), impls of external types, functions, inline tests.
+
+    Also `unwrap` / `panic!` / `dbg!` hot spots, `unsafe` without a `// SAFETY:` comment above it, `allow(dead_code)` / `allow(unused...)` (`allow(unused_imports)` is fine in `src/prelude.rs`), marker comments (`TODO`, `FIXME`, `HACK`, `XXX`, `TEMP`, `DEBUG`), identical and empty files. Findings come with the file, line and source line; sections without findings are left out. The `tests/` directories and inline tests (`#[cfg(test)]`, `#[test]`) are not checked, except for the place of inline tests. Written to `docs/forge/code-review.md`.
   * `backup` — `<project>-<datetime>.zip` of the project files (without `target` and everything from `.gitignore`) into `dest` (`~/Backups` by default).
-  * `build` — profile (`debug` / `release` / custom), `features`, `all_features`, `no_default_features`, `workspace`, `package` (by default the main crate of a multi-crate workspace: the one with `src/` in the project root), `target`, extra `args`; Rust, Node, Go, Python, Maven, Gradle, .NET, CMake, Make, Zig, Swift.
-  * `test` — all tests or one by name (a file in `tests/` or a function filter), with the features required in `Cargo.toml`; an example with the same name in `examples/` runs after the test, or alone if there is no such test.
   * `release` — remote (GitHub or GitLab; offers to add one) and version first, then all tests, then a `--release` build of the whole project; only if both pass the changes are committed, the branch is pushed (upstream is set when needed) and the version tag is created and pushed.
 
-  `analyze`, `test` and `build` work relative to the current directory: inside `myproject/crates/sub` they cover that crate only, not the whole `myproject/` workspace.
-
-  Everything is `.gitignore`-aware. The agent never touches the file system or spawns processes itself: all of it goes through client-side scripts. The logic lives in dependency-free modules covered by the tests in `tests/`.
+  Everything is `.gitignore`-aware. The agent never touches the file system or spawns processes itself: all of it goes through client-side scripts. The logic lives in modules independent of the agent runtime, covered by inline tests.
 
 ---
 

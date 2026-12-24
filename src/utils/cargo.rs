@@ -91,11 +91,7 @@ pub async fn resolve_cargo_version(
     let root_cmd =
         format!("if [ -f {dir_q}/Cargo.toml ]; then cat {dir_q}/Cargo.toml; else exit 1; fi");
 
-    let root_res = match event!(Dialog::silent_script(Shell, root_cmd), 60, CommandResult)? {
-        Some(res) => res,
-        None => return Err(Error::OperationTimeout.into()),
-    };
-
+    let root_res = event!(Shell(root_cmd, false), 60)?;
     if !root_res.success {
         return Ok(VersionResolution::NoneFound);
     }
@@ -114,11 +110,7 @@ pub async fn resolve_cargo_version(
         "cd {dir_q} && find . -name Cargo.toml -not -path './Cargo.toml' -not -path '*/target/*' -not -path '*/.git/*' -not -path '*/node_modules/*' | while IFS= read -r f; do printf '===MANIFEST:%s===\\n' \"$f\" && cat \"$f\"; done"
     );
 
-    let scan_res = match event!(Dialog::silent_script(Shell, scan_cmd), 60, CommandResult)? {
-        Some(res) => res,
-        None => return Err(Error::OperationTimeout.into()),
-    };
-
+    let scan_res = event!(Shell(scan_cmd, false), 60)?;
     if !scan_res.success {
         return Ok(VersionResolution::NoneFound);
     }

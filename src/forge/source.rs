@@ -349,3 +349,199 @@ fn walk(dir: &Dir, prefix: &str, opts: &TreeOptions, out: &mut String) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Tests of the module description (`//!`) reader.
+    mod docs {
+        use crate::forge::source::module_doc;
+
+        #[test]
+        fn first_line_of_the_module_comment() {
+            let src = "//! Scans the project.\n//! Second line.\n\nuse std::fmt;\n";
+            assert_eq!(module_doc(src).as_deref(), Some("Scans the project."));
+        }
+
+        #[test]
+        fn skips_license_header_and_attributes() {
+            let src = "// Copyright (C) 2026\n// GPL\n\n#![allow(unused)]\n//! Agent entry point.\nfn main() {}\n";
+            assert_eq!(module_doc(src).as_deref(), Some("Agent entry point."));
+        }
+
+        #[test]
+        fn skips_block_license_header() {
+            let src = "/*\n * License\n * //! not a doc\n */\n//! Real doc\nmod a;\n";
+            assert_eq!(module_doc(src).as_deref(), Some("Real doc"));
+            assert_eq!(
+                module_doc("/* one line */\n//! After\n").as_deref(),
+                Some("After")
+            );
+        }
+
+        #[test]
+        fn heading_loses_hash_and_empty_lines_are_skipped() {
+            assert_eq!(module_doc("//!\n//! # Title\n").as_deref(), Some("Title"));
+        }
+
+        #[test]
+        fn item_or_outer_doc_ends_the_search() {
+            assert_eq!(module_doc("use std::io;\n//! late\n"), None);
+            assert_eq!(module_doc("/// outer\nfn f() {}\n//! late\n"), None);
+            assert_eq!(module_doc(""), None);
+        }
+    }
+
+    /// Tests of the comment / literal stripper.
+    mod lexer {
+        use crate::forge::source::strip;
+
+        #[test]
+        fn line_and_block_comments_are_blanked() {
+            let src = "mod a; // mod b;\n/* mod c; */ mod d;\n";
+            let out = strip(src, false);
+            assert!(out.contains("mod a;"));
+            assert!(out.contains("mod d;"));
+            assert!(!out.contains("mod b"));
+            assert!(!out.contains("mod c"));
+        }
+
+        #[test]
+        fn nested_block_comments() {
+            let out = strip("/* a /* mod x; */ mod y; */ mod z;", false);
+            assert!(!out.contains("mod x"));
+            assert!(!out.contains("mod y"));
+            assert!(out.contains("mod z;"));
+        }
+
+        #[test]
+        fn strings_are_kept_or_blanked() {
+            let src = r#"let s = "mod x;"; mod y;"#;
+            assert!(strip(src, false).contains("mod x;"));
+            let blank = strip(src, true);
+            assert!(!blank.contains("mod x"));
+            assert!(blank.contains("mod y;"));
+        }
+
+        #[test]
+        fn escaped_quote_does_not_end_the_string() {
+            let blank = strip(r#"let s = "a \" mod x; "; mod y;"#, true);
+            assert!(!blank.contains("mod x"));
+            assert!(blank.contains("mod y;"));
+        }
+
+        #[test]
+        fn raw_strings() {
+            let blank = strip("let s = r#\"mod x; \" still\"#; mod y;", true);
+            assert!(!blank.contains("mod x"));
+            assert!(blank.contains("mod y;"));
+            // an identifier that merely ends with `r` is not a raw string
+            let out = strip("let bar = \"q\"; mod z;", true);
+            assert!(out.contains("mod z;"));
+        }
+
+        #[test]
+        fn chars_and_lifetimes() {
+            let blank = strip(
+                "let c = '{'; fn f<'a>(x: &'a str) {} let d = '\\''; mod y;",
+                true,
+            );
+            // the brace in the char literal is gone, the lifetime is untouched
+            assert_eq!(blank.matches('{').count(), 1);
+            assert!(blank.contains("<'a>"));
+            assert!(blank.contains("&'a str"));
+            assert!(blank.contains("mod y;"));
+        }
+
+        #[test]
+        fn layout_is_preserved() {
+            let src = "// комментарий\nlet s = \"héllo\"; /* ü\n ü */ x\n";
+            for blank in [true, false] {
+                let out = strip(src, blank);
+                assert_eq!(out.len(), src.len(), "byte length must be kept");
+                assert_eq!(out.matches('\n').count(), src.matches('\n').count());
+            }
+        }
+    }
+
+    /// Tests of the file tree renderer.
+    mod tree {
+        use crate::forge::source::{TreeFile, TreeOptions, render_tree as render};
+
+        fn f(path: &str, doc: Option<&str>) -> TreeFile {
+            TreeFile {
+                path: path.into(),
+                doc: doc.map(String::from),
+            }
+        }
+
+        #[test]
+        fn directories_first_with_descriptions() {
+            let files = vec![
+                f("main.rs", Some("Entry point.")),
+                f("Cargo.toml", None),
+                f("src/lib.rs", Some("Library root.")),
+                f("src/a.rs", None),
+            ];
+            let out = render("proj", &files, &TreeOptions::default());
+            let expected = "proj/\n\
+                    ├── src/\n\
+                    │   ├── a.rs\n\
+                    │   └── lib.rs — Library root.\n\
+                    ├── Cargo.toml\n\
+                    └── main.rs — Entry point.\n";
+            assert_eq!(out, expected);
+        }
+
+        #[test]
+        fn single_child_directories_are_collapsed() {
+            let files = vec![
+                f("crates/core/src/lib.rs", None),
+                f("crates/core/src/util.rs", None),
+            ];
+            let out = render("p", &files, &TreeOptions::default());
+            assert!(out.contains("└── crates/core/src/\n"), "{out}");
+            assert!(out.contains("    ├── lib.rs\n"));
+        }
+
+        #[test]
+        fn collapse_stops_at_a_directory_with_files() {
+            let files = vec![f("a/x.rs", None), f("a/b/y.rs", None)];
+            let out = render("p", &files, &TreeOptions::default());
+            assert!(out.contains("└── a/\n"));
+            assert!(out.contains("    ├── b/\n"));
+        }
+
+        #[test]
+        fn long_file_lists_are_cut() {
+            let files: Vec<TreeFile> = (0..10)
+                .map(|i| f(&format!("assets/{i:02}.png"), None))
+                .collect();
+            let opts = TreeOptions {
+                max_files_per_dir: 3,
+                doc_chars: 50,
+            };
+            let out = render("p", &files, &opts);
+            assert!(out.contains("00.png"));
+            assert!(out.contains("02.png"));
+            assert!(!out.contains("03.png"));
+            assert!(out.contains("... and 7 more file(s)"));
+        }
+
+        #[test]
+        fn long_descriptions_are_clipped_to_one_line() {
+            let long = "word ".repeat(100);
+            let files = vec![f("a.rs", Some(&long))];
+            let out = render(
+                "p",
+                &files,
+                &TreeOptions {
+                    max_files_per_dir: 10,
+                    doc_chars: 30,
+                },
+            );
+            let line = out.lines().find(|l| l.contains("a.rs")).unwrap();
+            assert!(line.ends_with("..."));
+            assert!(line.chars().count() < 60);
+        }
+    }
+}

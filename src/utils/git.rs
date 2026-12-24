@@ -10,10 +10,7 @@ async fn run_git(tx: &Sender<Bytes>, path: &Path, git_args: &str) -> Result<Comm
     let dir_q = shell_quote(&path.to_string_lossy());
     let cmd = format!("cd {dir_q} && git {git_args}");
 
-    match event!(Dialog::silent_script(Shell, cmd), 120)? {
-        Some(res) => Ok(res),
-        None => Err(Error::OperationTimeout.into()),
-    }
+    Ok(event!(Shell(cmd, false), 120)?)
 }
 
 /// Checks whether `path` is inside a git working tree (including subdirectories).

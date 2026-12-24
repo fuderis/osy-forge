@@ -3,14 +3,13 @@ use crate::{
         self,
         diag::Findings,
         io,
-        lang::{self, BuildOpts},
+        lang::{self},
         project::{self, OUT_DIR},
         run, source,
         stats::{self, FileStat},
-        unused,
+        style, unused,
     },
     prelude::*,
-    utils::resolve_target_path,
 };
 
 use anylm::Schema;
@@ -31,7 +30,7 @@ pub struct ScanAction {
 }
 
 #[derive(Debug, Deserialize, Schema)]
-pub struct PrettyAction {
+pub struct CheckAction {
     /// Optional target project directory path. Defaults to current working path if omitted.
     pub path: Option<String>,
     /// Compiler diagnostics for Rust: `check` (default, `cargo check`), `clippy` (slower, more hints) or `off` (fastest).
@@ -112,40 +111,6 @@ fn clean(s: Option<String>) -> Option<String> {
     s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Trims the items and drops the empty ones.
-fn clean_list(list: Option<Vec<String>>) -> Vec<String> {
-    list.unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_opts(
-    profile: Option<String>,
-    features: Option<Vec<String>>,
-    all_features: Option<bool>,
-    no_default_features: Option<bool>,
-    package: Option<String>,
-    target: Option<String>,
-    args: Option<Vec<String>>,
-    workspace: Option<bool>,
-) -> BuildOpts {
-    BuildOpts {
-        profile: clean(profile),
-        features: clean_list(features),
-        all_features: all_features.unwrap_or(false),
-        no_default_features: no_default_features.unwrap_or(false),
-        package: clean(package),
-        workspace: workspace.unwrap_or(false),
-        scope: Vec::new(),
-        target: clean(target),
-        // arguments are passed as they are: an empty one can be meaningful
-        args: args.unwrap_or_default(),
-    }
-}
-
 // ---------- helpers ----------
 
 /// The report for the Answer: cut when too long, the file has everything.
@@ -172,7 +137,7 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
     let _guard = forge::guard(&root).await?;
 
     event!(Thinking("Listing project files..."))?;
@@ -226,7 +191,7 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
         .collect();
 
     let name = forge::project_name(&root);
-    let mut md = format!("# Architecture of `{name}`\n\n");
+    let mut md = format!("# Project tree of `{name}`\n\n");
     md.push_str(&format!("- Root: `{}`\n- Files: {total}\n", root.display()));
     if !langs.is_empty() {
         let l: Vec<&str> = langs.iter().map(|l| l.label()).collect();
@@ -265,16 +230,16 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
     Ok(())
 }
 
-// ---------- analyze ----------
+// ---------- check ----------
 
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
-pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) -> Result<()> {
+pub async fn handle_check(tx: Sender<Bytes>, query: ToolQuery<CheckAction>) -> Result<()> {
     let ToolQuery {
         current_path,
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
     let max = payload.max_items.map(|n| n as usize).unwrap_or(40).max(1);
 
     let (clippy, check) = match clean(payload.analyzer).map(|s| s.to_lowercase()).as_deref() {
@@ -403,7 +368,14 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
                 if stats::is_test_path(path) {
                     continue;
                 }
-                let h = stats::code_hints(text);
+                match style::check(path, text) {
+                    Some(found) if !found.is_empty() => {
+                        report.style.insert(path.clone(), found);
+                    }
+                    Some(_) => {}
+                    None => report.unparsed.push(path.clone()),
+                }
+                let h = stats::code_hints(path, text);
                 if !h.is_empty() {
                     hints.insert(path.clone(), h);
                 }
@@ -412,6 +384,7 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
                 }
             }
             undocumented.sort();
+            report.unparsed.sort();
             report.hints = hints;
             report.undocumented = undocumented;
             let pairs: Vec<(String, &str)> = texts
@@ -430,27 +403,24 @@ pub async fn handle_pretty(tx: Sender<Bytes>, query: ToolQuery<PrettyAction>) ->
                 report.compiler_label = format!("cargo {cmd}");
                 report.findings = run::run_compiler(&tx, &root, clippy, ws).await?;
             } else {
-                report.compiler_label = "off".into();
-                report.findings =
-                    Findings::skipped("Compiler analysis is disabled (analyzer = off).");
+                report.findings = Findings::default();
             }
         }
         None => {
             report.compiler_label = "none".into();
-            report.findings = Findings::skipped(
-                "No Cargo.toml in the project root: compiler diagnostics and module checks are available for Rust only. Use the `build` tool to compile other languages.",
-            );
+            report.findings =
+                Findings::skipped("No Cargo.toml in the project root: Rust checks were skipped.");
         }
     }
 
     report.large = stats::large_files(&stat_files, stats::LARGE_FILE_LINES);
 
     event!(Thinking(
-        "Writing the report to `{OUT_DIR}/code-audit.md`..."
+        "Writing the report to `{OUT_DIR}/code-review.md`..."
     ))?;
     let md = stats::render(&report, max);
-    let file = format!("{OUT_DIR}/code-audit.md");
-    io::write_file(&tx, &root, &file, &forge::with_notice("pretty", &md)).await?;
+    let file = format!("{OUT_DIR}/code-review.md");
+    io::write_file(&tx, &root, &file, &forge::with_notice("check", &md)).await?;
     info!("Project analyzed: `{}`", root.display());
 
     let answer = clip_answer(&md, &file);
@@ -467,7 +437,7 @@ pub async fn handle_backup(tx: Sender<Bytes>, query: ToolQuery<BackupAction>) ->
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
     let dest = clean(payload.dest).unwrap_or_else(|| "~/Backups".to_string());
     let dest_sh = lang::dest_expr(&dest).map_err(Error::Custom)?;
     if dest.starts_with('/') && Path::new(&dest).starts_with(&root) {
@@ -535,73 +505,6 @@ pub async fn handle_backup(tx: Sender<Bytes>, query: ToolQuery<BackupAction>) ->
     Ok(())
 }
 
-// ---------- build ----------
-
-#[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
-pub async fn handle_build(tx: Sender<Bytes>, query: ToolQuery<BuildAction>) -> Result<()> {
-    let ToolQuery {
-        current_path,
-        payload,
-        ..
-    } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
-    let opts = make_opts(
-        payload.profile,
-        payload.features,
-        payload.all_features,
-        payload.no_default_features,
-        payload.package,
-        payload.target,
-        payload.args,
-        payload.workspace,
-    );
-    let _guard = forge::guard(&root).await?;
-
-    event!(Thinking("Detecting the build system..."))?;
-    let names = io::root_names(&tx, &root).await?;
-    let langs = run::pick_langs(payload.language.as_deref(), &names, &root)?;
-
-    let outcome = run::build(&tx, &root, &names, &langs, &opts).await?;
-    info!("Build finished in `{}`, ok: {}", root.display(), outcome.ok);
-
-    event!(Answer(outcome.md))?;
-    Ok(())
-}
-
-// ---------- test ----------
-
-#[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
-pub async fn handle_test(tx: Sender<Bytes>, query: ToolQuery<TestAction>) -> Result<()> {
-    let ToolQuery {
-        current_path,
-        payload,
-        ..
-    } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
-    let name = clean(payload.name);
-    let opts = make_opts(
-        payload.profile,
-        payload.features,
-        payload.all_features,
-        payload.no_default_features,
-        payload.package,
-        payload.target,
-        payload.args,
-        None,
-    );
-    let _guard = forge::guard(&root).await?;
-
-    event!(Thinking("Detecting the build system..."))?;
-    let names = io::root_names(&tx, &root).await?;
-    let langs = run::pick_langs(payload.language.as_deref(), &names, &root)?;
-
-    let outcome = run::test(&tx, &root, &names, &langs, name.as_deref(), &opts).await?;
-    info!("Tests finished in `{}`, ok: {}", root.display(), outcome.ok);
-
-    event!(Answer(outcome.md))?;
-    Ok(())
-}
-
 // ---------- release ----------
 
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
@@ -611,7 +514,7 @@ pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) 
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
     let branch = clean(payload.branch).unwrap_or_else(|| "main".to_string());
     let version = clean(payload.version);
     let _guard = forge::guard(&root).await?;

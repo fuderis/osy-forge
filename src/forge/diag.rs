@@ -17,6 +17,8 @@ pub struct Diag {
     pub level: String,
     pub code: String,
     pub message: String,
+    /// Source line of the primary span.
+    pub snippet: String,
     /// First `help:` hint of the compiler / clippy.
     pub help: Option<String>,
     /// The compiler offers a machine-applicable fix (`cargo fix` / `clippy --fix`).
@@ -136,7 +138,12 @@ pub fn parse_messages(stdout: &str, root: &Path, workspace_root: &Path) -> Vec<D
         if !seen.insert((file.clone(), line, col, code.clone(), text.clone())) {
             continue;
         }
+        let snippet = span
+            .and_then(|s| s["text"][0]["text"].as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         out.push(Diag {
+            snippet,
             file,
             line,
             col,
@@ -156,9 +163,7 @@ pub fn parse_messages(stdout: &str, root: &Path, workspace_root: &Path) -> Vec<D
 /// Diagnostics with the same `(level, file, code, message)` collapsed into one entry.
 struct Group<'a> {
     first: &'a Diag,
-    count: usize,
-    min_line: u32,
-    max_line: u32,
+    lines: Vec<u32>,
     autofix: bool,
 }
 
@@ -176,18 +181,16 @@ fn group<'a>(diags: &'a [&'a Diag]) -> Vec<Group<'a>> {
         match index.get(&key) {
             Some(&i) => {
                 let g = &mut groups[i];
-                g.count += 1;
-                g.min_line = g.min_line.min(d.line);
-                g.max_line = g.max_line.max(d.line);
+                if !g.lines.contains(&d.line) {
+                    g.lines.push(d.line);
+                }
                 g.autofix |= d.autofix;
             }
             None => {
                 index.insert(key, groups.len());
                 groups.push(Group {
                     first: d,
-                    count: 1,
-                    min_line: d.line,
-                    max_line: d.line,
+                    lines: vec![d.line],
                     autofix: d.autofix,
                 });
             }
@@ -200,12 +203,11 @@ fn render_group(g: &Group) -> String {
     let d = g.first;
     let place = if d.file.is_empty() {
         "(no location)".to_string()
-    } else if g.count == 1 {
+    } else if let [_] = g.lines[..] {
         format!("{}:{}:{}", d.file, d.line, d.col)
-    } else if g.min_line == g.max_line {
-        format!("{}:{} ({}x)", d.file, g.min_line, g.count)
     } else {
-        format!("{}:{}..{} ({}x)", d.file, g.min_line, g.max_line, g.count)
+        let lines: Vec<String> = g.lines.iter().map(u32::to_string).collect();
+        format!("{}:{}", d.file, lines.join(","))
     };
     let code = if d.code.is_empty() {
         String::new()
@@ -222,40 +224,28 @@ fn render_group(g: &Group) -> String {
     } else {
         ""
     };
-    format!("`{place}`{code} {}{help}{fix}", d.message)
+    let source = match d.snippet.as_str() {
+        "" => String::new(),
+        s if s.contains('`') => format!(" `` {s} ``"),
+        s => format!(" `{s}`"),
+    };
+    format!("`{place}`{code} {}{source}{help}{fix}", d.message)
 }
 
-/// Renders the compiler section of `analysis.md`. `label`: e.g. `cargo check`.
+/// Renders the compiler section of the report; empty if there is nothing to tell. `label`: e.g.
+/// `cargo check`.
 pub fn render(f: &Findings, label: &str, max: usize) -> String {
     let mut md = String::new();
-    let _ = writeln!(md, "## Compiler diagnostics ({label})\n");
-    if let Some(n) = &f.note {
-        let _ = writeln!(md, "> {n}\n");
-    }
-    if !f.ran {
+    if f.note.is_none() && f.diagnostics.is_empty() {
         return md;
     }
-
-    let fixable = f.diagnostics.iter().filter(|d| d.autofix).count();
+    let _ = writeln!(md, "## Compiler diagnostics ({label})\n");
     let _ = writeln!(
         md,
-        "Errors: **{}**, warnings: **{}**, auto-fixable: {fixable}\n",
-        f.errors(),
-        f.warnings()
+        "Errors break the build, warnings often hide bugs: fix both.\n"
     );
-
-    let mut by_code: HashMap<&str, usize> = HashMap::new();
-    for d in f.diagnostics.iter().filter(|d| !d.code.is_empty()) {
-        *by_code.entry(d.code.as_str()).or_default() += 1;
-    }
-    let mut codes: Vec<_> = by_code.into_iter().collect();
-    codes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    if !codes.is_empty() {
-        let _ = writeln!(md, "Most frequent lints:");
-        for (code, n) in codes.iter().take(10) {
-            let _ = writeln!(md, "- `{code}` x {n}");
-        }
-        md.push('\n');
+    if let Some(n) = &f.note {
+        let _ = writeln!(md, "> {n}\n");
     }
 
     for level in ["error", "warning"] {
@@ -264,13 +254,7 @@ pub fn render(f: &Findings, label: &str, max: usize) -> String {
             continue;
         }
         let groups = group(&of_level);
-        let _ = writeln!(
-            md,
-            "### {level}s ({} in {} group{})\n",
-            of_level.len(),
-            groups.len(),
-            if groups.len() == 1 { "" } else { "s" }
-        );
+        let _ = writeln!(md, "### {level}s\n");
         for g in groups.iter().take(max) {
             let _ = writeln!(md, "- {}", render_group(g));
         }
@@ -279,8 +263,152 @@ pub fn render(f: &Findings, label: &str, max: usize) -> String {
         }
         md.push('\n');
     }
-    if f.diagnostics.is_empty() {
-        let _ = writeln!(md, "No diagnostics.\n");
-    }
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::forge::diag::{Findings, parse_messages, render};
+    use std::path::Path;
+
+    fn msg(level: &str, code: &str, text: &str, file: &str, line: u32, extra: &str) -> String {
+        format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"{level}","message":"{text}","code":{{"code":"{code}"}},"spans":[{{"file_name":"{file}","line_start":{line},"column_start":5,"is_primary":true,"suggested_replacement":null}}],"children":[{extra}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn parses_sorts_and_dedups() {
+        let help = r#"{"level":"help","message":"remove it","spans":[{"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}]}"#;
+        let out = [
+        "Compiling x v0.1.0".to_string(),
+        msg("warning", "unused_imports", "unused import: `std::fmt`", "src/a.rs", 3, help),
+        msg("warning", "unused_imports", "unused import: `std::fmt`", "src/a.rs", 3, help), // duplicate
+        msg("error", "E0425", "cannot find value `x`", "src/b.rs", 9, ""),
+        msg("warning", "dead_code", "function never used", "/home/u/.cargo/registry/src/dep/lib.rs", 1, ""),
+        msg("warning", "dead_code", "function never used", "/proj/src/c.rs", 7, ""),
+        r#"{"reason":"compiler-message","message":{"level":"error","message":"aborting due to 1 previous error","code":null,"spans":[],"children":[]}}"#.to_string(),
+        "not json".to_string(),
+    ]
+    .join("\n");
+
+        let d = parse_messages(&out, Path::new("/proj"), Path::new("/proj"));
+        let got: Vec<(&str, &str, u32)> = d
+            .iter()
+            .map(|x| (x.level.as_str(), x.file.as_str(), x.line))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("error", "src/b.rs", 9),
+                ("warning", "src/a.rs", 3),
+                ("warning", "src/c.rs", 7)
+            ]
+        );
+        assert!(d[1].autofix);
+        assert_eq!(d[1].help.as_deref(), Some("remove it"));
+        assert!(!d[0].autofix);
+    }
+
+    #[test]
+    fn rendering_groups_repeated_lints() {
+        let lines: Vec<String> = (1..=5)
+            .map(|i| {
+                msg(
+                    "warning",
+                    "clippy::needless_return",
+                    "unneeded `return`",
+                    "src/a.rs",
+                    i * 10,
+                    "",
+                )
+            })
+            .chain([msg("error", "E0308", "mismatched types", "src/b.rs", 2, "")])
+            .collect();
+        let f = Findings {
+            ran: true,
+            note: None,
+            diagnostics: parse_messages(&lines.join("\n"), Path::new("/p"), Path::new("/p")),
+        };
+        assert_eq!((f.errors(), f.warnings()), (1, 5));
+
+        let md = render(&f, "cargo clippy", 50);
+        assert!(md.contains("## Compiler diagnostics (cargo clippy)"));
+        assert!(md.contains("### errors"));
+        assert!(
+            md.contains("`src/a.rs:10,20,30,40,50` `clippy::needless_return`: unneeded `return`"),
+            "{md}"
+        );
+        assert!(md.contains("`src/b.rs:2:5` `E0308`: mismatched types"));
+    }
+
+    #[test]
+    fn skipped_run_renders_only_the_note() {
+        let md = render(
+            &Findings::skipped("compiler analysis is disabled."),
+            "off",
+            10,
+        );
+        assert!(md.contains("> compiler analysis is disabled."));
+        assert!(!md.contains("Errors:"));
+    }
+
+    #[test]
+    fn clean_run() {
+        let f = Findings {
+            ran: true,
+            note: None,
+            diagnostics: vec![],
+        };
+        assert!(render(&f, "cargo check", 10).is_empty());
+    }
+
+    #[test]
+    fn only_the_scope_of_the_caller_is_reported() {
+        // cargo runs in the workspace `/ws`; the caller works in `/ws/crates/sub`
+        let out = [
+            msg(
+                "warning",
+                "unused_imports",
+                "in the sub crate",
+                "crates/sub/src/lib.rs",
+                3,
+                "",
+            ),
+            msg(
+                "warning",
+                "unused_imports",
+                "in a sibling crate",
+                "crates/other/src/lib.rs",
+                5,
+                "",
+            ),
+            msg(
+                "warning",
+                "dead_code",
+                "absolute, in scope",
+                "/ws/crates/sub/src/a.rs",
+                1,
+                "",
+            ),
+            msg(
+                "warning",
+                "dead_code",
+                "absolute, outside",
+                "/ws/crates/other/src/a.rs",
+                1,
+                "",
+            ),
+        ]
+        .join("\n");
+
+        let d = parse_messages(&out, Path::new("/ws/crates/sub"), Path::new("/ws"));
+        let got: Vec<(&str, u32)> = d.iter().map(|x| (x.file.as_str(), x.line)).collect();
+        assert_eq!(got, [("src/a.rs", 1), ("src/lib.rs", 3)]);
+
+        // from the workspace root nothing is cut off
+        let all = parse_messages(&out, Path::new("/ws"), Path::new("/ws"));
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].file, "crates/other/src/a.rs");
+    }
 }

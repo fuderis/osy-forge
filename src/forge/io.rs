@@ -2,8 +2,8 @@
 //! through the agent's Script event (`Dialog::silent_script`), the agent itself touches nothing.
 
 use super::{
-    project::{self, IgnoreRules, Workspace, is_hard_excluded, is_vcs_or_build},
     lang::{self, Logged, shell_quote},
+    project::{self, IgnoreRules, Workspace, is_hard_excluded, is_vcs_or_build},
 };
 use crate::prelude::*;
 
@@ -39,10 +39,7 @@ pub async fn sh(tx: &Sender<Bytes>, root: &Path, script: &str) -> Result<Command
         "cd {} || exit 1\n{script}",
         shell_quote(&root.to_string_lossy())
     );
-    match event!(Dialog::silent_script(Shell, cmd), 120)? {
-        Some(res) => Ok(res),
-        None => Err(Error::OperationTimeout.into()),
-    }
+    Ok(event!(Shell(cmd, false), 120)?)
 }
 
 /// Runs a long script (build, tests, compiler checks) in `root`.
@@ -51,10 +48,7 @@ pub async fn sh_long(tx: &Sender<Bytes>, root: &Path, script: &str) -> Result<Co
         "cd {} || exit 1\n{script}",
         shell_quote(&root.to_string_lossy())
     );
-    match event!(Dialog::silent_script(Shell, cmd), 3600)? {
-        Some(res) => Ok(res),
-        None => Err(Error::OperationTimeout.into()),
-    }
+    Ok(event!(Shell(cmd, false), 3600)?)
 }
 
 /// Runs a long script with a bounded output: only the exit code, the lines matching `grep` and the

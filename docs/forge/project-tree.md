@@ -14,13 +14,13 @@
 
 | Crate | Version | Path | Description | Targets |
 |---|---|---|---|---|
-| `osy-forge` | 0.7.5 | `.` | Development tools and project management agent. | bin:osy-forge, test:forge_backup, test:forge_cargo, test:forge_diag, test:forge_docs, test:forge_ignore, test:forge_lang, test:forge_lexer, test:forge_stats, test:forge_testplan, test:forge_tree, test:forge_unused, test:git_refs |
+| `osy-forge` | 0.8.0 | `.` | Development tools and project management agent. | bin:osy-forge, test:forge_backup, test:forge_cargo, test:forge_diag, test:forge_docs, test:forge_ignore, test:forge_lang, test:forge_lexer, test:forge_stats, test:forge_testplan, test:forge_tree, test:forge_unused, test:git_refs |
 
 ### Dependencies between workspace crates
 
 - `osy-forge` -> osy-event, osy-share, osy-skill
 
-### `osy-forge` 0.7.5
+### `osy-forge` 0.8.0
 
 - Path: `.`
 - Description: Development tools and project management agent.

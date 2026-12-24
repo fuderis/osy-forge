@@ -1,7 +1,6 @@
 use crate::{
     git::{commit, ops},
     prelude::*,
-    utils::resolve_target_path,
 };
 
 use anylm::Schema;
@@ -57,7 +56,7 @@ pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Res
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
 
     let answer = ops::diff(&tx, &root).await?;
     event!(Answer(answer))?;
@@ -71,7 +70,7 @@ pub async fn handle_commit(tx: Sender<Bytes>, query: ToolQuery<CommitAction>) ->
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
 
     let answer = commit::run_commit_flow(&tx, &root).await?;
     info!("Git commit executed in `{}`", root.display());
@@ -86,7 +85,7 @@ pub async fn handle_push(tx: Sender<Bytes>, query: ToolQuery<PushAction>) -> Res
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
 
     let answer = ops::push(
         &tx,
@@ -106,7 +105,7 @@ pub async fn handle_tag(tx: Sender<Bytes>, query: ToolQuery<TagAction>) -> Resul
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
 
     let answer = ops::tag(
         &tx,
@@ -127,7 +126,7 @@ pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) ->
         payload,
         ..
     } = query;
-    let root = resolve_target_path(payload.path, current_path)?;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
 
     let answer = ops::branch(&tx, &root, payload.name, payload.create).await?;
     event!(Answer(answer))?;

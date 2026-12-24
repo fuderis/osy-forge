@@ -1,7 +1,8 @@
 //! Text statistics and code-smell hints that need no compiler: big files and functions, leftovers
 //! (`dbg!`, `todo!`, TODO / TEMP / DEBUG comments), `unwrap` hot spots, `unsafe` without a
 //! `// SAFETY:` comment, duplicated and empty files, files without a module description. Every hint
-//! comes with its line numbers. Rendered into `code-audit.md` together with the other findings.
+//! comes with its source line. Rendered into `code-review.md` together with the other findings
+//! (the style rules live in `style`); sections without findings are left out.
 //!
 //! Not checked: the `tests/` directories (unwrap and panic are normal there) and inline tests
 //! (`#[cfg(test)]` modules, `#[test]` functions): they are left out of the hints and of the line
@@ -10,6 +11,7 @@
 use super::{
     diag::{self, Findings},
     source,
+    style::{self, Rule},
     unused::UnusedReport,
 };
 use std::{
@@ -19,11 +21,11 @@ use std::{
 
 /// Files with more lines of code than this are reported as too big (doc comments and inline tests
 /// are not counted).
-pub const LARGE_FILE_LINES: usize = 800;
+pub const LARGE_FILE_LINES: usize = 1500;
 /// Functions longer than this are reported as too big.
-pub const LARGE_FN_LINES: usize = 400;
-/// Line numbers shown per hint of a file, the rest is replaced with `...`.
-const SHOWN_LINES: usize = 10;
+pub const LARGE_FN_LINES: usize = 350;
+/// Source lines shown per hint of a file, the rest is listed by line numbers.
+const SHOWN_SNIPPETS: usize = 5;
 
 /// Extensions of files that are counted as source code.
 const CODE_EXT: &[&str] = &[
@@ -85,6 +87,8 @@ pub struct CodeHints {
     pub unsafe_blocks: Vec<usize>,
     pub allow_dead_code: Vec<usize>,
     pub long_fns: Vec<LongFn>,
+    /// Source text of the lines named above.
+    pub snippets: BTreeMap<usize, String>,
 }
 
 impl CodeHints {
@@ -428,7 +432,8 @@ fn lines_of(code: &str, needles: &[&str]) -> Vec<usize> {
     out
 }
 
-pub fn code_hints(source: &str) -> CodeHints {
+/// Hints of the file `path`. `src/prelude.rs` may `allow(unused_imports)`.
+pub fn code_hints(path: &str, source: &str) -> CodeHints {
     let todo_lines = comment_markers(source);
 
     // inline tests may unwrap and panic freely: they are not looked at
@@ -440,15 +445,34 @@ pub fn code_hints(source: &str) -> CodeHints {
         .filter(|n| !has_safety_comment(&raw, n - 1))
         .collect();
 
-    CodeHints {
+    let prelude = path == "src/prelude.rs" || path.ends_with("/src/prelude.rs");
+    let allows = if prelude {
+        code.replace("allow(unused_imports)", "")
+    } else {
+        code.clone()
+    };
+
+    let mut hints = CodeHints {
         unwraps: lines_of(&code, &[".unwrap()", ".expect("]),
         panics: lines_of(&code, &["panic!(", "todo!(", "unimplemented!("]),
         todo_lines,
         dbg_macros: lines_of(&code, &["dbg!("]),
         unsafe_blocks,
-        allow_dead_code: lines_of(&code, &["allow(dead_code)", "allow(unused"]),
+        allow_dead_code: lines_of(&allows, &["allow(dead_code)", "allow(unused"]),
         long_fns: long_functions(&code, LARGE_FN_LINES),
-    }
+        snippets: BTreeMap::new(),
+    };
+    hints.snippets = hints
+        .unwraps
+        .iter()
+        .chain(&hints.panics)
+        .chain(hints.todo_lines.iter().map(|(n, _)| n))
+        .chain(&hints.dbg_macros)
+        .chain(&hints.unsafe_blocks)
+        .chain(&hints.allow_dead_code)
+        .filter_map(|&n| raw.get(n - 1).map(|line| (n, style::snippet(line))))
+        .collect();
+    hints
 }
 
 /// Groups of files with identical content (only files of at least `min_lines` lines).
@@ -482,6 +506,10 @@ pub struct Report {
     pub duplicates: Vec<Vec<String>>,
     pub empty_files: Vec<String>,
     pub undocumented: Vec<String>,
+    /// Broken style rules by file.
+    pub style: BTreeMap<String, Vec<style::Finding>>,
+    /// Rust files that could not be parsed, so the style rules were not checked.
+    pub unparsed: Vec<String>,
     pub unused: UnusedReport,
     pub unused_note: Option<String>,
     pub findings: Findings,
@@ -490,11 +518,79 @@ pub struct Report {
     pub skipped_big: Vec<String>,
 }
 
-fn list(md: &mut String, title: &str, items: &[String], max: usize) {
+/// A `###` subsection with a line about its rule; nothing if there are no items.
+fn list(md: &mut String, title: &str, about: &str, items: &[String], max: usize) {
     if items.is_empty() {
         return;
     }
-    let _ = writeln!(md, "### {title} ({})\n", items.len());
+    let _ = writeln!(md, "### {title}\n\n{about}\n");
+    bullets(md, items, max);
+}
+
+/// An inline code span that survives backticks inside of the code.
+fn code_span(code: &str) -> String {
+    if code.contains('`') {
+        format!("`` {code} ``")
+    } else {
+        format!("`{code}`")
+    }
+}
+
+/// The offending source lines of one kind of hint, for files with at least `min` occurrences.
+fn snippets(
+    hints: &BTreeMap<String, CodeHints>,
+    pick: fn(&CodeHints) -> Vec<usize>,
+    min: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, h) in hints {
+        let mut lines = pick(h);
+        if lines.len() < min {
+            continue;
+        }
+        lines.dedup();
+        for n in lines.iter().take(SHOWN_SNIPPETS) {
+            let code = h.snippets.get(n).map(String::as_str).unwrap_or("");
+            out.push(format!("`{path}:{n}` {}", code_span(code)));
+        }
+        if lines.len() > SHOWN_SNIPPETS {
+            let rest: Vec<String> = lines[SHOWN_SNIPPETS..]
+                .iter()
+                .map(usize::to_string)
+                .collect();
+            out.push(format!("`{path}`: also lines {}", rest.join(", ")));
+        }
+    }
+    out
+}
+
+/// The findings of one style rule.
+fn style_items(r: &Report, rule: Rule) -> Vec<String> {
+    r.style
+        .iter()
+        .flat_map(|(path, found)| found.iter().map(move |f| (path, f)))
+        .filter(|(_, f)| f.rule == rule)
+        .map(|(path, f)| {
+            let note = if f.note.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", f.note)
+            };
+            format!("`{path}:{}` {}{note}", f.line, code_span(&f.code))
+        })
+        .collect()
+}
+
+/// A `##` section with a line about its rule; nothing if there are no items.
+fn section(md: &mut String, title: &str, about: &str, items: &[String], max: usize) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(md, "## {title}\n\n{about}\n");
+    bullets(md, items, max);
+}
+
+fn bullets(md: &mut String, items: &[String], max: usize) {
     for i in items.iter().take(max) {
         let _ = writeln!(md, "- {i}");
     }
@@ -504,80 +600,7 @@ fn list(md: &mut String, title: &str, items: &[String], max: usize) {
     md.push('\n');
 }
 
-/// `line `12``, `lines `12`, `40``: the distinct line numbers, each one in backticks (the renderer
-/// colours such spans), the rest after `SHOWN_LINES` is replaced with `...`.
-fn fmt_lines(lines: &[usize]) -> String {
-    let mut distinct: Vec<usize> = lines.to_vec();
-    distinct.dedup();
-    let mut shown: Vec<String> = distinct
-        .iter()
-        .take(SHOWN_LINES)
-        .map(|n| format!("`{n}`"))
-        .collect();
-    if distinct.len() > SHOWN_LINES {
-        shown.push("...".to_string());
-    }
-    let label = if distinct.len() == 1 { "line" } else { "lines" };
-    format!("{label} {}", shown.join(", "))
-}
-
-/// `path`: count (lines), the files with the most hints first.
-fn top(
-    hints: &BTreeMap<String, CodeHints>,
-    pick: fn(&CodeHints) -> &Vec<usize>,
-    min: usize,
-) -> Vec<String> {
-    let mut v: Vec<(&Vec<usize>, &String)> = hints
-        .iter()
-        .map(|(p, h)| (pick(h), p))
-        .filter(|(l, _)| l.len() >= min)
-        .collect();
-    v.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(b.1)));
-    v.into_iter()
-        .map(|(l, p)| format!("`{p}`: {} ({})", l.len(), fmt_lines(l)))
-        .collect()
-}
-
-/// `path`: count (lines `n` MARKERS, ...), the files with the most markers first.
-fn marker_items(hints: &BTreeMap<String, CodeHints>) -> Vec<String> {
-    let mut files: Vec<(&String, &CodeHints)> = hints
-        .iter()
-        .filter(|(_, h)| !h.todo_lines.is_empty())
-        .collect();
-    files.sort_by(|a, b| {
-        b.1.todo_lines
-            .len()
-            .cmp(&a.1.todo_lines.len())
-            .then(a.0.cmp(b.0))
-    });
-
-    files
-        .into_iter()
-        .map(|(path, h)| {
-            let mut lines: Vec<String> = h
-                .todo_lines
-                .iter()
-                .take(SHOWN_LINES)
-                .map(|(n, m)| format!("`{n}` {}", m.join("/")))
-                .collect();
-            if h.todo_lines.len() > SHOWN_LINES {
-                lines.push("...".to_string());
-            }
-            let label = if h.todo_lines.len() == 1 {
-                "line"
-            } else {
-                "lines"
-            };
-            format!(
-                "`{path}`: {} ({label} {})",
-                h.todo_lines.len(),
-                lines.join(", ")
-            )
-        })
-        .collect()
-}
-
-/// Functions over `LARGE_FN_LINES` lines: `path`: `name` (line `n`, N lines), the longest first.
+/// Functions over `LARGE_FN_LINES` lines, the longest first.
 fn long_fn_items(hints: &BTreeMap<String, CodeHints>) -> Vec<String> {
     let mut v: Vec<(&String, &LongFn)> = hints
         .iter()
@@ -590,7 +613,7 @@ fn long_fn_items(hints: &BTreeMap<String, CodeHints>) -> Vec<String> {
             .then(a.1.line.cmp(&b.1.line))
     });
     v.into_iter()
-        .map(|(p, f)| format!("`{p}`: `{}` (line `{}`, {} lines)", f.name, f.line, f.lines))
+        .map(|(p, f)| format!("`{p}:{}` `fn {}`: {} lines", f.line, f.name, f.lines))
         .collect()
 }
 
@@ -603,171 +626,170 @@ pub fn problem_count(r: &Report) -> usize {
         + r.unused.deps.len()
         + r.large.len()
         + r.hints.values().map(|h| h.long_fns.len()).sum::<usize>()
+        + r.style.values().map(Vec::len).sum::<usize>()
 }
 
 pub fn render(r: &Report, max: usize) -> String {
-    let mut md = String::new();
-    let _ = writeln!(md, "# Improvements of `{}`\n", r.project);
-    let _ = writeln!(
-        md,
-        "Files: {} ({} Rust). Compiler errors: {}, warnings: {}. Unused files: {}, unused modules: {}, \
-         missing modules: {}, unused dependencies: {}, files over {} lines: {}, \
-         functions over {} lines: {}.\n",
-        r.files_total,
-        r.rust_files,
-        r.findings.errors(),
-        r.findings.warnings(),
-        r.unused.files.len(),
-        r.unused.dirs.len(),
-        r.unused.missing_mods.len(),
-        r.unused.deps.len(),
-        LARGE_FILE_LINES,
-        r.large.len(),
-        LARGE_FN_LINES,
-        r.hints.values().map(|h| h.long_fns.len()).sum::<usize>(),
-    );
+    let mut md = format!("# Code review of `{}`\n\n", r.project);
+    let header = md.len();
 
     md.push_str(&diag::render(&r.findings, &r.compiler_label, max));
 
     // ---- unused / missing ----
-    let _ = writeln!(md, "## Unused files and modules\n");
-    if let Some(n) = &r.unused_note {
-        let _ = writeln!(md, "> {n}\n");
-    }
     let u = &r.unused;
-    if u.files.is_empty() && u.dirs.is_empty() && u.missing_mods.is_empty() {
-        let _ = writeln!(md, "None found.\n");
-    } else {
+    if !(u.files.is_empty() && u.dirs.is_empty() && u.missing_mods.is_empty()) {
+        let _ = writeln!(md, "## Unused files and modules\n");
         let _ = writeln!(
             md,
-            "`.rs` files that no `mod` declaration reaches from any target (files starting with `_` are ignored).\n"
+            "Every `.rs` file must be reachable through `mod`, and every `mod` must have its file: \
+             otherwise code is dead or the build breaks.\n"
         );
-        let dirs: Vec<String> = u
-            .dirs
-            .iter()
-            .map(|(d, n)| format!("`{d}/` ({n} files, none of them is reachable)"))
-            .collect();
-        list(&mut md, "Unused modules (directories)", &dirs, max);
+        if let Some(n) = &r.unused_note {
+            let _ = writeln!(md, "> {n}\n");
+        }
+        if !u.unread.is_empty() {
+            let _ = writeln!(
+                md,
+                "> Unreadable files were not followed: {}.\n",
+                u.unread.join(", ")
+            );
+        }
+        let dirs: Vec<String> = u.dirs.iter().map(|(d, _)| format!("`{d}/`")).collect();
+        list(
+            &mut md,
+            "Unused directories",
+            "No file here is compiled: delete the directory or declare it with `mod`.",
+            &dirs,
+            max,
+        );
         let files: Vec<String> = u.files.iter().map(|f| format!("`{f}`")).collect();
-        list(&mut md, "Unused files", &files, max);
+        list(
+            &mut md,
+            "Unused files",
+            "Not compiled, so it silently goes stale: delete it or declare it with `mod`.",
+            &files,
+            max,
+        );
         let missing: Vec<String> = u
             .missing_mods
             .iter()
             .map(|m| format!("`mod {};` in `{}`: no such file", m.name, m.file))
             .collect();
-        list(&mut md, "Declared modules without a file", &missing, max);
-    }
-    if !u.unread.is_empty() {
-        let _ = writeln!(
-            md,
-            "> {} reachable file(s) could not be read, modules declared in them were not followed.\n",
-            u.unread.len()
+        list(
+            &mut md,
+            "Declared modules without a file",
+            "The compiler cannot find the module: add the file or remove the `mod`.",
+            &missing,
+            max,
         );
     }
 
     // ---- dependencies ----
-    let _ = writeln!(md, "## Unused dependencies (heuristic)\n");
-    if u.deps.is_empty() {
-        let _ = writeln!(md, "None found.\n");
-    } else {
-        for d in u.deps.iter().take(max) {
+    let deps: Vec<String> = u
+        .deps
+        .iter()
+        .map(|d| {
             let kind = if d.kind == "normal" {
                 String::new()
             } else {
                 format!(" ({})", d.kind)
             };
-            let _ = writeln!(md, "- `{}`: `{}`{kind}: {}", d.package, d.name, d.reason);
-        }
-        if u.deps.len() > max {
-            let _ = writeln!(md, "- ... and {} more", u.deps.len() - max);
-        }
-        let _ = writeln!(
-            md,
-            "\n> Name-based check: it can miss crates whose library name differs from the package name and \
-             flags crates that are only needed to enable features of other crates. For a precise answer use \
-             `cargo machete` or `cargo +nightly udeps`.\n"
-        );
-    }
-
-    // ---- large files ----
-    let _ = writeln!(md, "## Large files (more than {LARGE_FILE_LINES} lines)\n");
-    let _ = writeln!(
-        md,
-        "Lines of code: doc comments and inline tests of Rust files are not counted.\n"
+            format!("`{}`: `{}`{kind}: {}", d.package, d.name, d.reason)
+        })
+        .collect();
+    section(
+        &mut md,
+        "Unused dependencies (heuristic)",
+        "They slow down the build and enlarge the attack surface. Matched by name, so verify before removing.",
+        &deps,
+        max,
     );
-    if r.large.is_empty() {
-        let _ = writeln!(md, "None found.\n");
-    } else {
-        for (p, n) in r.large.iter().take(max) {
-            let _ = writeln!(md, "- `{p}`: {n} lines");
-        }
-        if r.large.len() > max {
-            let _ = writeln!(md, "- ... and {} more", r.large.len() - max);
-        }
-        md.push('\n');
-    }
 
-    // ---- large functions ----
-    let _ = writeln!(
-        md,
-        "## Large functions (more than {LARGE_FN_LINES} lines)\n"
+    // ---- size ----
+    let large: Vec<String> = r
+        .large
+        .iter()
+        .map(|(p, n)| format!("`{p}`: {n} lines"))
+        .collect();
+    section(
+        &mut md,
+        &format!("Files over {LARGE_FILE_LINES} lines"),
+        "Big files are hard to read and review: split them into modules.",
+        &large,
+        max,
     );
-    let fns = long_fn_items(&r.hints);
-    if fns.is_empty() {
-        let _ = writeln!(md, "None found.\n");
-    } else {
-        for f in fns.iter().take(max) {
-            let _ = writeln!(md, "- {f}");
-        }
-        if fns.len() > max {
-            let _ = writeln!(md, "- ... and {} more", fns.len() - max);
-        }
-        md.push('\n');
-    }
+    section(
+        &mut md,
+        &format!("Functions over {LARGE_FN_LINES} lines"),
+        "Long functions are hard to follow and test: extract parts into smaller ones.",
+        &long_fn_items(&r.hints),
+        max,
+    );
+
+    // ---- style ----
+    section(
+        &mut md,
+        "Missing doc comments",
+        "Public items need a real `///` comment (not empty, not `TODO`), so the API is clear without reading the code.",
+        &style_items(r, Rule::Doc),
+        max,
+    );
+    section(
+        &mut md,
+        "Types in `utils`",
+        "`utils` is for simple helpers only: move types and their handlers into their own modules.",
+        &style_items(r, Rule::UtilsType),
+        max,
+    );
+    section(
+        &mut md,
+        "Item order",
+        "Order: imports, `type`, `const`, `static`, types with their `impl` (trait impls last), external impls, functions, tests. One layout makes code easy to find.",
+        &style_items(r, Rule::Order),
+        max,
+    );
 
     // ---- hints ----
-    let _ = writeln!(md, "## Code hints (Rust, heuristic)\n");
-    let sections = [
+    let hints = [
         (
-            "Files with many `unwrap` / `expect` calls",
-            top(&r.hints, |h| &h.unwraps, 5),
+            "Many `unwrap` / `expect` calls",
+            "Each one can crash the program: return the error with `?` instead.",
+            snippets(&r.hints, |h| h.unwraps.clone(), 5),
         ),
         (
-            "Panicking macros (`panic!`, `todo!`, `unimplemented!`)",
-            top(&r.hints, |h| &h.panics, 1),
+            "Panicking macros",
+            "They abort at runtime: return an error or finish the code.",
+            snippets(&r.hints, |h| h.panics.clone(), 1),
         ),
         (
-            "Leftover `dbg!` macros",
-            top(&r.hints, |h| &h.dbg_macros, 1),
+            "Leftover `dbg!`",
+            "Debug output pollutes stderr: remove it or use the logger.",
+            snippets(&r.hints, |h| h.dbg_macros.clone(), 1),
         ),
         (
-            "Marker comments (TODO, FIXME, HACK, XXX, TEMP, DEBUG)",
-            marker_items(&r.hints),
+            "Marker comments",
+            "Unfinished or temporary code: resolve it or move it to the issue tracker.",
+            snippets(&r.hints, |h| h.todo_lines.iter().map(|t| t.0).collect(), 1),
         ),
         (
-            "`unsafe` code without a `// SAFETY:` comment above it",
-            top(&r.hints, |h| &h.unsafe_blocks, 1),
+            "`unsafe` without `// SAFETY:`",
+            "The compiler cannot verify `unsafe`: state why it is sound.",
+            snippets(&r.hints, |h| h.unsafe_blocks.clone(), 1),
         ),
         (
             "`allow(dead_code)` / `allow(unused...)`",
-            top(&r.hints, |h| &h.allow_dead_code, 1),
+            "It hides real warnings: remove the unused code and the attribute.",
+            snippets(&r.hints, |h| h.allow_dead_code.clone(), 1),
         ),
     ];
-    let mut any = false;
-    for (title, items) in &sections {
-        any |= !items.is_empty();
-        list(&mut md, title, items, max);
+    if hints.iter().any(|(_, _, items)| !items.is_empty()) {
+        let _ = writeln!(md, "## Code hints\n");
+        for (title, about, items) in &hints {
+            list(&mut md, title, about, items, max);
+        }
     }
-    if !any {
-        let _ = writeln!(md, "Nothing suspicious found.\n");
-    }
-    let _ = writeln!(
-        md,
-        "> Comments, inline tests (`#[cfg(test)]`, `#[test]`) and the files of `tests/` are not checked.\n"
-    );
 
     // ---- housekeeping ----
-    let _ = writeln!(md, "## Housekeeping\n");
     let dups: Vec<String> = r
         .duplicates
         .iter()
@@ -778,27 +800,464 @@ pub fn render(r: &Report, max: usize) -> String {
                 .join(" = ")
         })
         .collect();
-    list(&mut md, "Identical files", &dups, max);
-    let empty: Vec<String> = r.empty_files.iter().map(|p| format!("`{p}`")).collect();
-    list(&mut md, "Empty files", &empty, max);
-    let undoc: Vec<String> = r.undocumented.iter().map(|p| format!("`{p}`")).collect();
-    list(
-        &mut md,
-        "Rust files without a `//!` description (the file tree of `scan` shows no text for them)",
-        &undoc,
-        max,
-    );
-    if !r.skipped_big.is_empty() {
-        let big: Vec<String> = r.skipped_big.iter().map(|p| format!("`{p}`")).collect();
-        list(
-            &mut md,
-            "Rust files too big to be analysed in depth",
-            &big,
-            max,
-        );
+    let paths = |v: &[String]| -> Vec<String> { v.iter().map(|p| format!("`{p}`")).collect() };
+    let undoc: Vec<String> = r
+        .undocumented
+        .iter()
+        .filter(|p| !p.ends_with("/main.rs") && !p.ends_with("/lib.rs"))
+        .cloned()
+        .collect();
+    let housekeeping = [
+        (
+            "Identical files",
+            "Copies drift apart: keep one and reuse it.",
+            dups,
+        ),
+        (
+            "Empty files",
+            "They are only noise: delete or fill them.",
+            paths(&r.empty_files),
+        ),
+        (
+            "Files without a `//!` description",
+            "A `//!` line says what the module is for and shows up in the `scan` tree.",
+            paths(&undoc),
+        ),
+        (
+            "Too big to analyse",
+            "These files were not checked: split them.",
+            paths(&r.skipped_big),
+        ),
+        (
+            "Not parsed",
+            "Style rules were skipped for these files: fix the syntax errors.",
+            paths(&r.unparsed),
+        ),
+    ];
+    if housekeeping.iter().any(|(_, _, items)| !items.is_empty()) {
+        let _ = writeln!(md, "## Housekeeping\n");
+        for (title, about, items) in &housekeeping {
+            list(&mut md, title, about, items, max);
+        }
     }
-    if dups.is_empty() && empty.is_empty() && undoc.is_empty() && r.skipped_big.is_empty() {
-        let _ = writeln!(md, "Nothing to report.");
+
+    if md.len() == header {
+        md.push_str("No problems found.\n");
     }
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::forge::diag;
+    use crate::forge::stats::{
+        CodeHints, FileStat, LARGE_FILE_LINES, LARGE_FN_LINES, LongFn, Report, code_hints,
+        code_lines, comment_markers, duplicates, is_code_file, is_test_path, large_files,
+        long_functions, render,
+    };
+
+    fn fs(path: &str, lines: usize) -> FileStat {
+        FileStat {
+            path: path.into(),
+            lines,
+        }
+    }
+
+    #[test]
+    fn large_files_are_code_only_and_sorted() {
+        let files = [
+            fs("src/a.rs", LARGE_FILE_LINES + 1),
+            fs("src/b.rs", LARGE_FILE_LINES),
+            fs("web/app.ts", LARGE_FILE_LINES + 500),
+            fs("data/dump.json", 90_000),
+            fs("Cargo.lock", 5000),
+        ];
+        let big = large_files(&files, LARGE_FILE_LINES);
+        assert_eq!(
+            big,
+            [
+                ("web/app.ts".to_string(), LARGE_FILE_LINES + 500),
+                ("src/a.rs".to_string(), LARGE_FILE_LINES + 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn code_file_extensions() {
+        assert!(is_code_file("a/b.RS"));
+        assert!(is_code_file("x.tsx"));
+        assert!(!is_code_file("README.md"));
+        assert!(!is_code_file("Makefile"));
+    }
+
+    #[test]
+    fn hints_ignore_comments_strings_and_unit_tests() {
+        let src = r#"
+fn f() {
+    // x.unwrap(); todo!()
+    let a = foo().unwrap();
+    let b = bar().expect("msg");
+    let s = "baz().unwrap() panic!(";
+    dbg!(a);
+    unsafe { core::hint::unreachable_unchecked() }
+}
+// TODO: split this file
+#[allow(dead_code)]
+fn g() { panic!("boom"); todo!() }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { x().unwrap(); y().unwrap(); }
+}
+"#;
+        let h = code_hints("src/a.rs", src);
+        assert_eq!(
+            h,
+            CodeHints {
+                unwraps: vec![4, 5],
+                panics: vec![12, 12],
+                todo_lines: vec![(10, vec!["TODO"])],
+                dbg_macros: vec![7],
+                unsafe_blocks: vec![8],
+                allow_dead_code: vec![11],
+                long_fns: vec![],
+                snippets: h.snippets.clone(),
+            }
+        );
+        assert!(code_hints("src/a.rs", "fn clean() {}\n").is_empty());
+    }
+
+    #[test]
+    fn identical_files() {
+        let a = "line\n".repeat(20);
+        let b = "other\n".repeat(20);
+        let files = vec![
+            ("x/a.rs".to_string(), a.as_str()),
+            ("y/a.rs".to_string(), a.as_str()),
+            ("z/b.rs".to_string(), b.as_str()),
+            ("t/s1.rs".to_string(), "tiny\n"),
+            ("t/s2.rs".to_string(), "tiny\n"),
+        ];
+        // short files are not interesting
+        assert_eq!(
+            duplicates(&files, 10),
+            [vec!["x/a.rs".to_string(), "y/a.rs".to_string()]]
+        );
+    }
+
+    #[test]
+    fn report_renders_every_section() {
+        let mut r = Report {
+            project: "demo".into(),
+            files_total: 10,
+            rust_files: 4,
+            compiler_label: "cargo check".into(),
+            ..Default::default()
+        };
+        r.large = vec![("src/big.rs".into(), LARGE_FILE_LINES + 100)];
+        r.hints.insert(
+            "src/a.rs".into(),
+            CodeHints {
+                unwraps: vec![3, 8, 8, 20, 21, 30, 31, 32, 99],
+                dbg_macros: vec![5],
+                ..Default::default()
+            },
+        );
+        r.hints.insert(
+            "src/b.rs".into(),
+            CodeHints {
+                todo_lines: vec![(4, vec!["TODO"]), (9, vec!["TEMP", "DEBUG"])],
+                ..Default::default()
+            },
+        );
+        r.duplicates = vec![vec!["a.rs".into(), "b.rs".into()]];
+        r.empty_files = vec!["src/empty.rs".into()];
+        r.undocumented = vec!["src/a.rs".into()];
+        r.unused.files = vec!["src/old.rs".into()];
+        r.unused.dirs = vec![("src/fluor".into(), 3)];
+        r.findings = diag::Findings {
+            ran: true,
+            note: None,
+            diagnostics: vec![],
+        };
+
+        let large_heading = format!("## Files over {LARGE_FILE_LINES} lines");
+        let large_item = format!("`src/big.rs`: {} lines", LARGE_FILE_LINES + 100);
+        let md = render(&r, 40);
+        for needle in [
+            "# Code review of `demo`",
+            "## Unused files and modules",
+            "`src/fluor/`",
+            "`src/old.rs`",
+            large_heading.as_str(),
+            large_item.as_str(),
+            "`src/a.rs`: also lines 31, 32, 99",
+            "Leftover `dbg!`",
+            "`src/b.rs:9`",
+            "`a.rs` = `b.rs`",
+            "Empty files",
+            "without a `//!` description",
+        ] {
+            assert!(md.contains(needle), "missing `{needle}` in:\n{md}");
+        }
+        // sections without findings are left out
+        for absent in ["Compiler diagnostics", "Unused dependencies", "Item order"] {
+            assert!(!md.contains(absent), "`{absent}` in:\n{md}");
+        }
+    }
+
+    #[test]
+    fn a_clean_project_gets_a_one_line_report() {
+        let r = Report {
+            project: "demo".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            render(&r, 40),
+            "# Code review of `demo`\n\nNo problems found.\n"
+        );
+    }
+
+    #[test]
+    fn the_prelude_may_allow_unused_imports() {
+        let src = "#![allow(unused_imports)]\n";
+        for path in ["src/prelude.rs", "crates/x/src/prelude.rs"] {
+            assert!(code_hints(path, src).is_empty());
+        }
+        assert_eq!(code_hints("src/a.rs", src).allow_dead_code, [1]);
+        let dead = "#![allow(dead_code)]\n";
+        assert_eq!(code_hints("src/prelude.rs", dead).allow_dead_code, [1]);
+    }
+
+    #[test]
+    fn marker_comments_are_whole_words_in_comments() {
+        let src = "\
+fn f() {
+    // TODO: later
+    let x = 1; // TEMP: remove before commit
+    /* DEBUG
+       and FIXME */
+    let s = \"TODO in a string\"; // fine
+    // TEMPLATE, DEBUG_FLAG, todo, Debug are not markers
+    // HACK XXX TODO
+    let y = 2; // DEBUG
+}
+";
+        assert_eq!(
+            comment_markers(src),
+            [
+                (2, vec!["TODO"]),
+                (3, vec!["TEMP"]),
+                (4, vec!["DEBUG"]),
+                (5, vec!["FIXME"]),
+                (8, vec!["HACK", "XXX", "TODO"]),
+                (9, vec!["DEBUG"]),
+            ]
+        );
+        // markers inside of code or strings do not count
+        assert!(comment_markers("let a = \"TEMP DEBUG\"; let TODO = 1;\n").is_empty());
+        // non-ASCII text around the marker
+        assert_eq!(
+            comment_markers("// Убрать: TEMP отладка\n"),
+            [(1, vec!["TEMP"])]
+        );
+    }
+
+    #[test]
+    fn markers_are_counted_per_line() {
+        let h = code_hints("src/a.rs", "// TODO TEMP\nfn f() {}\n// DEBUG\n");
+        assert_eq!(h.todo_lines.len(), 2);
+        assert_eq!(
+            h.todo_lines,
+            [(1, vec!["TODO", "TEMP"]), (3, vec!["DEBUG"])]
+        );
+    }
+
+    #[test]
+    fn hints_show_the_code_not_a_count() {
+        let src = "fn f() {\n    dbg!(1);\n}\n";
+        let mut r = Report::default();
+        r.hints
+            .insert("src/a.rs".into(), code_hints("src/a.rs", src));
+        let md = render(&r, 40);
+        assert!(md.contains("- `src/a.rs:2` `dbg!(1);`"), "{md}");
+        assert!(!md.contains("times"), "{md}");
+    }
+
+    #[test]
+    fn unsafe_with_a_safety_comment_is_not_a_hint() {
+        let src = "\
+fn f(p: *const u8) -> u8 {
+    // SAFETY: the pointer comes from a live reference
+    let a = unsafe { *p };
+    // SAFETY: same as above,
+    // and a second line of the comment
+    #[allow(clippy::needless_return)]
+    let b = unsafe { *p };
+    // a plain comment is not enough
+    let c = unsafe { *p };
+
+    // SAFETY: separated with a blank line
+    //
+
+    let d = unsafe { *p };
+    let e = unsafe { *p }; // SAFETY: trailing is not above
+    a + b + c + d + e
+}
+/// # Safety
+/// The pointer must be valid.
+pub unsafe fn g(p: *const u8) -> u8 { *p }
+// Safety: the type has no interior state
+unsafe impl Send for X {}
+";
+        assert_eq!(code_hints("src/a.rs", src).unsafe_blocks, [9, 14, 15]);
+    }
+
+    #[test]
+    fn files_of_tests_directories_are_not_checked() {
+        assert!(is_test_path("tests/a.rs"));
+        assert!(is_test_path("crates/x/tests/it/a.rs"));
+        assert!(!is_test_path("src/tests.rs"));
+        assert!(!is_test_path("src/contests/a.rs"));
+        assert!(!is_test_path("tests")); // a file named like the directory
+
+        let files = [
+            fs("tests/big.rs", 5000),
+            fs("src/big.rs", LARGE_FILE_LINES + 100),
+        ];
+        assert_eq!(
+            large_files(&files, LARGE_FILE_LINES),
+            [("src/big.rs".to_string(), LARGE_FILE_LINES + 100)]
+        );
+    }
+
+    #[test]
+    fn inline_tests_are_not_looked_at_wherever_they_are() {
+        // tests in the middle of a file: the code after them is still checked
+        let src = "\
+fn a() { x().unwrap(); }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { y().unwrap(); panic!(\"{\"); }
+}
+#[test]
+fn lonely() { z().unwrap(); }
+#[tokio::test]
+async fn tokio_one() { z().unwrap(); }
+#[cfg(test)]
+mod more;
+#[cfg(test)]
+use helper::*;
+fn b() { w().unwrap(); }
+";
+        let h = code_hints("src/a.rs", src);
+        assert_eq!(h.unwraps, [1, 15]);
+        assert!(h.panics.is_empty());
+        // a hint is never about a test marker: no test, no hint
+        assert!(code_hints("src/a.rs", "fn clean() {}\n").is_empty());
+    }
+
+    #[test]
+    fn doc_comments_and_tests_are_not_lines_of_code() {
+        let src = "\
+//! Module doc
+//! second line
+
+/// Doc of f
+/// second line
+fn f() {
+    // a plain comment counts
+    let s = \"/// not a doc: a string
+/// that goes on\";
+}
+
+/** Block doc
+ * second
+ */
+fn g() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t() {}
+}
+";
+        // fn f (3 + 1 comment) + 2 lines of the string + `}` + blank, fn g, blank lines between
+        assert_eq!(code_lines(src), 9);
+        assert_eq!(code_lines(""), 0);
+        assert_eq!(code_lines("//! only docs\n/// more\n"), 0);
+    }
+
+    #[test]
+    fn long_functions_are_found_by_their_span() {
+        let body = "    let x = 1;\n".repeat(LARGE_FN_LINES);
+        let src = format!(
+            "fn short() {{}}\n\npub async fn long_one<T>(a: T) -> u8\nwhere\n    T: Copy,\n{{\n{body}}}\n\ntrait Tr {{ fn decl(&self); }}\nfn ptr(f: fn(u8) -> u8) {{ f(1); }}\n"
+        );
+        let found = long_functions(&src, LARGE_FN_LINES);
+        assert_eq!(
+            found,
+            [LongFn {
+                name: "long_one".into(),
+                line: 3,
+                lines: LARGE_FN_LINES + 5,
+            }]
+        );
+        // exactly at the limit is fine
+        let ok = format!(
+            "fn at_limit() {{\n{}}}\n",
+            "    x();\n".repeat(LARGE_FN_LINES - 2)
+        );
+        assert!(long_functions(&ok, LARGE_FN_LINES).is_empty());
+        assert_eq!(long_functions(&ok, LARGE_FN_LINES - 1).len(), 1);
+    }
+
+    #[test]
+    fn long_functions_come_with_hints_and_the_report() {
+        let src = format!("fn big() {{\n{}}}\n", "    x();\n".repeat(LARGE_FN_LINES));
+        let h = code_hints("src/a.rs", &src);
+        assert_eq!(h.long_fns.len(), 1);
+        assert_eq!(h.long_fns[0].line, 1);
+
+        let mut r = Report {
+            project: "demo".into(),
+            compiler_label: "off".into(),
+            ..Default::default()
+        };
+        r.hints.insert("src/a.rs".into(), h);
+        let md = render(&r, 40);
+        assert!(
+            md.contains(&format!("## Functions over {LARGE_FN_LINES} lines")),
+            "{md}"
+        );
+        assert!(
+            md.contains(&format!(
+                "`src/a.rs:1` `fn big`: {} lines",
+                LARGE_FN_LINES + 2
+            )),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn every_block_explains_its_rule() {
+        let mut r = Report::default();
+        r.empty_files = vec!["src/empty.rs".into()];
+        r.large = vec![("src/big.rs".into(), 900)];
+        let md = render(&r, 40);
+        assert!(
+            md.contains(&format!(
+                "## Files over {LARGE_FILE_LINES} lines\n\nBig files are hard"
+            )),
+            "{md}"
+        );
+        assert!(
+            md.contains("### Empty files\n\nThey are only noise"),
+            "{md}"
+        );
+    }
 }

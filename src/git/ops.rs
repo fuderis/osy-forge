@@ -157,22 +157,17 @@ pub async fn branch(
                     .map(|(r, b)| format!("{b} (remote: `{r}/{b}`)")),
             );
 
-            match event!(
-                Dialog::select("Switch to branch:".to_string(), options),
-                120
-            )? {
-                Some(Some(0)) => {
-                    let Some::<String>(n) = event!(
-                        Dialog::prompt(
+            match event!(Select("Switch to branch:".to_string(), options), 120)? {
+                Some(0) => {
+                    let n = event!(
+                        Prompt(
                             "Enter the new branch name:".to_string(),
                             Some("feature/my-branch".to_string()),
                             None
                         ),
-                        Duration::from_secs(120)
-                    )?
-                    else {
-                        return Err(Error::OperationTimeout.into());
-                    };
+                        120
+                    )?;
+
                     let n = n.trim().to_string();
                     if n.is_empty() {
                         return Ok("Branch switch was cancelled by the user.".to_string());
@@ -180,12 +175,11 @@ pub async fn branch(
                     create = Some(true);
                     n
                 }
-                Some(Some(idx)) if idx <= locals.len() => locals[idx - 1].clone(),
-                Some(Some(idx)) => remote_only[idx - 1 - locals.len()].1.clone(),
-                Some(None) => {
+                Some(idx) if idx <= locals.len() => locals[idx - 1].clone(),
+                Some(idx) => remote_only[idx - 1 - locals.len()].1.clone(),
+                None => {
                     return Ok("Branch switch was cancelled by the user.".to_string());
                 }
-                None => return Err(Error::OperationTimeout.into()),
             }
         }
     };
@@ -216,19 +210,19 @@ pub async fn branch(
             }
             None => {
                 let base = current.as_deref().unwrap_or("the current HEAD");
-                let answer = event!(
-                    Dialog::confirm(
+
+                if event!(
+                    Confirm(
                         format!("Branch `{name}` does not exist. Create it from `{base}`?"),
-                        Some(Confirm::No)
+                        No
                     ),
                     120
-                )?;
-                match answer {
-                    Some(Confirm::No) => {
-                        return Ok("Branch switch was cancelled by the user.".to_string());
-                    }
-                    None => return Err(Error::OperationTimeout.into()),
-                    _ => utils::SwitchMode::Create,
+                )?
+                .confirmed()
+                {
+                    utils::SwitchMode::Create
+                } else {
+                    return Ok("Branch switch was cancelled by the user.".to_string());
                 }
             }
         }
@@ -276,16 +270,15 @@ pub async fn pick_release_version(
                 .collect();
 
             match event!(
-                Dialog::select("Select crate to release version from:".to_string(), options),
+                Select("Select crate to release version from:".to_string(), options),
                 120
             )? {
-                Some(Some::<usize>(idx)) => {
+                Some(idx) => {
                     let chosen = &crates[idx];
                     let source = format!("`{}` ({})", chosen.manifest_path.display(), chosen.name);
                     Ok(Some((chosen.version.clone(), source)))
                 }
-                Some(None) => Ok(None),
-                None => Err(Error::OperationTimeout.into()),
+                None => Ok(None),
             }
         }
         cargo::VersionResolution::NoneFound => Err(Error::Custom(

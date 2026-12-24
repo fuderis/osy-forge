@@ -12,16 +12,10 @@ pub enum Error {
     #[display(fmt = "{0}: {1}")]
     Titled(String, DynError),
 
-    #[display(fmt = "Connection to the client is closed.")]
-    ConnectionClosed,
-
     #[from(skip)]
     #[display(fmt = "A non-existing tool was called `{0}`")]
     UnknownTool(String),
 
     #[display(fmt = "This feature is not supported on your OS.")]
     UnsupportedOS,
-
-    #[display(fmt = "Operation was aborted due to a timeout.")]
-    OperationTimeout,
 }

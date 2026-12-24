@@ -773,3 +773,564 @@ pub fn parse_output(stdout: &str) -> Option<(String, Option<u64>)> {
         .and_then(|s| s.trim().parse::<u64>().ok());
     Some((path.to_string(), size))
 }
+
+#[cfg(test)]
+mod tests {
+    /// Tests of the backup script, the destination and the names. The script is run for real in a
+    /// temporary directory (when `zip` or `python3` is available on the machine).
+    mod backup {
+        use crate::forge::lang::{backup_script, dest_expr, human_size, parse_output, safe_name};
+        use std::{fs, path::PathBuf, process::Command};
+
+        fn has(tool: &str) -> bool {
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("command -v {tool}"))
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("forge_backup_{tag}_{}_{nanos}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn destinations() {
+            assert_eq!(dest_expr("~").unwrap(), "\"$HOME\"");
+            assert_eq!(dest_expr("~/Backups").unwrap(), "\"$HOME\"/'Backups'");
+            assert_eq!(dest_expr("~/my backups").unwrap(), "\"$HOME\"/'my backups'");
+            assert_eq!(dest_expr("/var/backups").unwrap(), "'/var/backups'");
+            assert_eq!(dest_expr("/it's here").unwrap(), r"'/it'\''s here'");
+            assert!(dest_expr("relative/dir").unwrap_err().contains("absolute"));
+            assert!(dest_expr("").is_err());
+        }
+
+        #[test]
+        fn names_and_sizes() {
+            assert_eq!(safe_name("osy-forge_1.0"), "osy-forge_1.0");
+            assert_eq!(safe_name("my project/x"), "my_project_x");
+            assert_eq!(human_size(12), "12 B");
+            assert_eq!(human_size(2048), "2.0 KB");
+            assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
+        }
+
+        #[test]
+        fn output_parsing() {
+            assert_eq!(
+                parse_output("noise\nFORGE_OUT=/b/p-2026.zip\nFORGE_SIZE=1234\n"),
+                Some(("/b/p-2026.zip".to_string(), Some(1234)))
+            );
+            assert_eq!(
+                parse_output("FORGE_OUT=/b/x.zip\n"),
+                Some(("/b/x.zip".to_string(), None))
+            );
+            assert_eq!(parse_output("FORGE_FAIL=127\n"), None);
+        }
+
+        #[test]
+        fn the_script_is_valid_shell() {
+            let files = vec![
+                "a.rs".to_string(),
+                "dir with space/b.rs".to_string(),
+                "it's.txt".to_string(),
+            ];
+            let s = backup_script("\"$HOME\"/'Backups'", "proj", &files);
+            let out = Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&s)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn a_file_named_like_the_delimiter_does_not_break_the_list() {
+            let files = vec!["FORGE_LIST_END".to_string(), "x.rs".to_string()];
+            let s = backup_script("'/tmp'", "p", &files);
+            assert!(
+                s.contains("<<'FORGE_LIST_ENDX'"),
+                "the delimiter must be extended"
+            );
+            let out = Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&s)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        #[test]
+        fn creates_the_archive_with_a_top_level_directory() {
+            if !(has("zip") || has("python3")) {
+                eprintln!("skipped: neither zip nor python3 is installed");
+                return;
+            }
+            let root = temp_dir("src").join("my-project");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("with space")).unwrap();
+            fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+            fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+            fs::write(root.join("with space/it's here.txt"), "x\n").unwrap();
+            let dest = temp_dir("dest");
+
+            let files = vec![
+                "Cargo.toml".to_string(),
+                "src/main.rs".to_string(),
+                "with space/it's here.txt".to_string(),
+            ];
+            let dest_sh = dest_expr(dest.to_str().unwrap()).unwrap();
+            let s = backup_script(&dest_sh, "my-project", &files);
+
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(format!("cd '{}' && {{\n{s}\n}}", root.display()))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (path, size) = parse_output(&stdout).unwrap_or_else(|| {
+                panic!(
+                    "no archive: {stdout} {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+
+            // `<project>-<datetime>.zip` in the destination
+            let name = PathBuf::from(&path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                name.starts_with("my-project-") && name.ends_with(".zip"),
+                "{name}"
+            );
+            let stamp = &name["my-project-".len()..name.len() - ".zip".len()];
+            assert_eq!(stamp.len(), "2026-12-14_07-42-10".len(), "{stamp}");
+            assert!(size.unwrap() > 0);
+
+            if has("python3") {
+                let listing = Command::new("python3")
+            .arg("-c")
+            .arg("import sys, zipfile; print('\\n'.join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))")
+            .arg(&path)
+            .output()
+            .unwrap();
+                let names = String::from_utf8_lossy(&listing.stdout).into_owned();
+                assert_eq!(
+                    names.lines().collect::<Vec<_>>(),
+                    [
+                        "my-project/Cargo.toml",
+                        "my-project/src/main.rs",
+                        "my-project/with space/it's here.txt"
+                    ],
+                    "{names}"
+                );
+            }
+            let _ = fs::remove_dir_all(root.parent().unwrap());
+            let _ = fs::remove_dir_all(dest);
+        }
+    }
+
+    /// Tests of language detection, build / test scripts and the bounded-output wrapper.
+    /// The generated scripts are also syntax-checked with `sh -n` (never executed).
+    mod scripts {
+        use crate::forge::lang::*;
+        use std::process::Command;
+
+        fn files(names: &[&str]) -> Vec<String> {
+            names.iter().map(|s| s.to_string()).collect()
+        }
+
+        fn sh_ok(script: &str) {
+            let out = Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .expect("sh");
+            assert!(
+                out.status.success(),
+                "syntax error in:\n{script}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn all_langs() -> [Lang; 11] {
+            [
+                Lang::Rust,
+                Lang::Node,
+                Lang::Go,
+                Lang::Python,
+                Lang::Maven,
+                Lang::Gradle,
+                Lang::DotNet,
+                Lang::CMake,
+                Lang::Make,
+                Lang::Zig,
+                Lang::Swift,
+            ]
+        }
+
+        #[test]
+        fn detection() {
+            assert_eq!(
+                detect(&files(&["Cargo.toml", "package.json"])),
+                [Lang::Rust, Lang::Node]
+            );
+            assert_eq!(
+                detect(&files(&["go.mod", "Makefile"])),
+                [Lang::Go, Lang::Make]
+            );
+            // a Makefile next to CMakeLists.txt is just a wrapper
+            assert_eq!(
+                detect(&files(&["CMakeLists.txt", "Makefile"])),
+                [Lang::CMake]
+            );
+            assert_eq!(detect(&files(&["App.sln"])), [Lang::DotNet]);
+            assert_eq!(detect(&files(&["pyproject.toml"])), [Lang::Python]);
+            assert!(detect(&files(&["README.md"])).is_empty());
+        }
+
+        #[test]
+        fn language_names() {
+            assert_eq!(Lang::parse("TypeScript"), Some(Lang::Node));
+            assert_eq!(Lang::parse("c++"), Some(Lang::CMake));
+            assert_eq!(Lang::parse("cobol"), None);
+        }
+
+        #[test]
+        fn quoting() {
+            assert_eq!(q("plain-1.0/x"), "plain-1.0/x");
+            assert_eq!(q("it's"), r"'it'\''s'");
+            assert_eq!(q(""), "''");
+        }
+
+        #[test]
+        fn explicit_package_selection_in_args() {
+            let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert!(selects_packages(&a(&["--workspace"])));
+            assert!(selects_packages(&a(&["--locked", "-p", "core"])));
+            assert!(selects_packages(&a(&["-pcore"])));
+            assert!(selects_packages(&a(&["--package=core"])));
+            assert!(selects_packages(&a(&["--exclude", "x"])));
+            assert!(!selects_packages(&a(&[
+                "--locked",
+                "-j4",
+                "--features",
+                "x"
+            ])));
+            assert!(!selects_packages(&[]));
+        }
+
+        #[test]
+        fn rust_build_flags() {
+            let o = BuildOpts {
+                profile: Some("release".into()),
+                features: vec!["a".into(), "b".into()],
+                no_default_features: true,
+                package: Some("core".into()),
+                target: Some("x86_64-unknown-linux-musl".into()),
+                args: vec!["--".into(), "-v".into()],
+                ..Default::default()
+            };
+            let p = build_plan(Lang::Rust, &o, &[]);
+            assert_eq!(
+                p.script,
+                "cargo build --release -p core --features a,b --no-default-features --target x86_64-unknown-linux-musl -- -v"
+            );
+
+            let all = BuildOpts {
+                all_features: true,
+                features: vec!["ignored".into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                build_plan(Lang::Rust, &all, &[]).script,
+                "cargo build --all-features"
+            );
+
+            let custom = BuildOpts {
+                profile: Some("fast-dev".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_plan(Lang::Rust, &custom, &[]).script,
+                "cargo build --profile fast-dev"
+            );
+            assert_eq!(
+                build_plan(Lang::Rust, &BuildOpts::default(), &[]).script,
+                "cargo build"
+            );
+        }
+
+        #[test]
+        fn user_values_cannot_break_out_of_the_command() {
+            let o = BuildOpts {
+                features: vec!["x; rm -rf /".into()],
+                package: Some("$(reboot)".into()),
+                args: vec!["a b".into(), "`id`".into()],
+                ..Default::default()
+            };
+            let s = build_plan(Lang::Rust, &o, &[]).script;
+            assert!(s.contains("--features 'x; rm -rf /'"), "{s}");
+            assert!(s.contains("-p '$(reboot)'"));
+            assert!(s.contains("'a b' '`id`'"));
+            sh_ok(&s);
+        }
+
+        #[test]
+        fn other_languages() {
+            let release = BuildOpts {
+                profile: Some("release".into()),
+                ..Default::default()
+            };
+
+            let node = build_plan(
+                Lang::Node,
+                &release,
+                &files(&["package.json", "pnpm-lock.yaml"]),
+            );
+            assert!(node.script.contains("NODE_ENV=production pnpm run build"));
+            let npm = build_plan(
+                Lang::Node,
+                &BuildOpts {
+                    args: vec!["--watch=false".into()],
+                    ..Default::default()
+                },
+                &[],
+            );
+            assert!(
+                npm.script
+                    .contains("NODE_ENV=development npm run build -- --watch=false")
+            );
+
+            let go = BuildOpts {
+                profile: Some("release".into()),
+                features: vec!["pg".into()],
+                target: Some("linux/amd64".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_plan(Lang::Go, &go, &[]).script,
+                "GOOS=linux GOARCH=amd64 go build -ldflags='-s -w' -tags pg ./..."
+            );
+
+            assert!(
+                build_plan(Lang::DotNet, &release, &[])
+                    .script
+                    .contains("dotnet build -c Release")
+            );
+            assert!(
+                build_plan(Lang::CMake, &release, &[])
+                    .script
+                    .contains("-DCMAKE_BUILD_TYPE=Release")
+            );
+            assert!(
+                build_plan(Lang::Zig, &release, &[])
+                    .script
+                    .contains("-Doptimize=ReleaseFast")
+            );
+            assert!(
+                build_plan(Lang::Swift, &release, &[])
+                    .script
+                    .contains("swift build -c release")
+            );
+            assert!(
+                build_plan(Lang::Maven, &BuildOpts::default(), &[])
+                    .script
+                    .contains("package -DskipTests")
+            );
+            assert!(
+                build_plan(Lang::Gradle, &BuildOpts::default(), &[])
+                    .script
+                    .contains("build -x test")
+            );
+        }
+
+        #[test]
+        fn unsupported_flags_are_reported() {
+            let o = BuildOpts {
+                features: vec!["x".into()],
+                target: Some("t".into()),
+                ..Default::default()
+            };
+            let p = build_plan(Lang::Make, &o, &[]);
+            assert_eq!(p.script, "make");
+            assert_eq!(p.notes.len(), 2, "{:?}", p.notes);
+            // Go wants `os/arch`
+            let go = BuildOpts {
+                target: Some("wasm".into()),
+                ..Default::default()
+            };
+            assert!(!build_plan(Lang::Go, &go, &[]).notes.is_empty());
+        }
+
+        #[test]
+        fn test_scripts() {
+            let none = BuildOpts::default();
+            assert!(
+                test_plan(Lang::Go, Some("TestX"), &none, &[])
+                    .script
+                    .contains("go test -count=1 -run TestX ./...")
+            );
+            assert!(
+                test_plan(Lang::Node, Some("login"), &none, &[])
+                    .script
+                    .contains("npm test -- login")
+            );
+            assert!(
+                test_plan(Lang::Node, None, &none, &files(&["yarn.lock"]))
+                    .script
+                    .contains("yarn test")
+            );
+            assert!(
+                test_plan(Lang::Maven, Some("FooTest"), &none, &[])
+                    .script
+                    .contains("-Dtest=FooTest")
+            );
+            assert!(
+                test_plan(Lang::Gradle, Some("Foo*"), &none, &[])
+                    .script
+                    .contains("--tests 'Foo*'")
+            );
+            assert!(
+                test_plan(Lang::DotNet, Some("Login"), &none, &[])
+                    .script
+                    .contains("--filter 'FullyQualifiedName~Login'")
+            );
+            assert!(
+                test_plan(Lang::Swift, Some("A"), &none, &[])
+                    .script
+                    .contains("swift test --filter A")
+            );
+            assert!(
+                test_plan(Lang::CMake, Some("unit"), &none, &[])
+                    .script
+                    .contains("ctest -C Debug --output-on-failure -R unit")
+            );
+            assert!(
+                !test_plan(Lang::Make, Some("x"), &none, &[])
+                    .notes
+                    .is_empty()
+            );
+            assert!(
+                test_plan(Lang::Python, Some("auth"), &none, &[])
+                    .script
+                    .contains("-m pytest -k auth")
+            );
+        }
+
+        #[test]
+        fn every_generated_script_is_valid_shell() {
+            let rich = BuildOpts {
+                profile: Some("release".into()),
+                features: vec!["a".into(), "b".into()],
+                package: Some("pkg name".into()),
+                target: Some("linux/amd64".into()),
+                args: vec!["--flag".into(), "va lue".into()],
+                ..Default::default()
+            };
+            for opts in [BuildOpts::default(), rich] {
+                for lang in all_langs() {
+                    sh_ok(&build_plan(lang, &opts, &[]).script);
+                    sh_ok(&test_plan(lang, Some("some name"), &opts, &[]).script);
+                    sh_ok(&test_plan(lang, None, &opts, &[]).script);
+                    sh_ok(&wrap_logged(
+                        &build_plan(lang, &opts, &[]).script,
+                        100,
+                        Some("^error|a'b"),
+                    ));
+                }
+            }
+        }
+
+        #[test]
+        fn logged_wrapper_reports_exit_code_and_tail() {
+            let script =
+                "i=1; while [ $i -le 50 ]; do echo line$i; i=$((i+1)); done; echo oops >&2; exit 3";
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(wrap_logged(script, 5, Some("^line(7|8)$")))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "the wrapper itself always succeeds");
+
+            let parsed = parse_logged(&String::from_utf8_lossy(&out.stdout)).expect("markers");
+            assert_eq!(parsed.code, 3);
+            assert!(!parsed.ok());
+            assert_eq!(parsed.total_lines, 51);
+            assert_eq!(parsed.tail.lines().count(), 5);
+            assert!(parsed.tail.contains("line50"));
+            assert!(parsed.tail.contains("oops"), "stderr is part of the log");
+            assert!(!parsed.tail.contains("line10"));
+            // lines far from the end are still found by the pattern
+            assert_eq!(parsed.matches, "line7\nline8");
+
+            let ok = Command::new("sh")
+                .arg("-c")
+                .arg(wrap_logged("echo hi", 5, None))
+                .output()
+                .unwrap();
+            let parsed = parse_logged(&String::from_utf8_lossy(&ok.stdout)).unwrap();
+            assert!(parsed.ok());
+            assert_eq!(parsed.tail, "hi");
+            assert!(parsed.matches.is_empty());
+            assert!(parse_logged("garbage").is_none());
+        }
+
+        #[test]
+        fn rust_workspace_build() {
+            let o = BuildOpts {
+                profile: Some("release".into()),
+                workspace: true,
+                ..Default::default()
+            };
+            let p = build_plan(Lang::Rust, &o, &[]);
+            assert_eq!(p.script, "cargo build --release --workspace");
+            assert!(p.notes.is_empty());
+
+            // `workspace` wins over `package`, and says so
+            let both = BuildOpts {
+                workspace: true,
+                package: Some("core".into()),
+                ..Default::default()
+            };
+            let p = build_plan(Lang::Rust, &both, &[]);
+            assert_eq!(p.script, "cargo build --workspace");
+            assert_eq!(p.notes.len(), 1);
+
+            // other languages build everything anyway: no flag, no complaint
+            let node = build_plan(Lang::Node, &o, &[]);
+            assert!(!node.script.contains("--workspace"));
+            assert!(node.notes.is_empty());
+        }
+
+        #[test]
+        fn rust_workspace_build_of_a_part() {
+            let o = BuildOpts {
+                profile: Some("release".into()),
+                workspace: true,
+                scope: vec!["core".into(), "util".into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                build_plan(Lang::Rust, &o, &[]).script,
+                "cargo build --release -p core -p util"
+            );
+        }
+    }
+}
