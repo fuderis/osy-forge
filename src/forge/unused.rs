@@ -11,11 +11,21 @@ use super::{
     project::{DepInfo, TargetInfo, Workspace},
     source,
 };
+use macron::re;
 use regex::Regex;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::LazyLock,
 };
+
+static MOD_RE: LazyLock<Regex> =
+    LazyLock::new(|| re!(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{{])"));
+static PATH_ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| re!(r#"#\[\s*path\s*=\s*"([^"]*)"\s*\]\s*(?:pub\s*(?:\([^)]*\))?\s*)?$"#));
+static INCLUDE_RE: LazyLock<Regex> = LazyLock::new(|| re!(r#"\binclude!\s*\(\s*"([^"]+)"\s*\)"#));
+static ROOT_RE: LazyLock<Regex> = LazyLock::new(|| re!(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*::"));
+static EXTERN_RE: LazyLock<Regex> =
+    LazyLock::new(|| re!(r"\b(?:extern\s+crate|use)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:;|as\b)"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
@@ -24,21 +34,14 @@ enum Kind {
     Build,
 }
 
-fn kind_of(t: &TargetInfo) -> Kind {
-    if t.has_kind("custom-build") {
-        Kind::Build
-    } else if t.has_kind("test") || t.has_kind("example") || t.has_kind("bench") {
-        Kind::Tests
-    } else {
-        Kind::Runtime
-    }
-}
-
 /// Crate roots referenced by the files of one package, split by the kind of target.
 #[derive(Debug, Clone, Default)]
 pub struct PackageRefs {
+    /// Crates used by the code of the library and binaries.
     pub runtime: BTreeSet<String>,
+    /// Crates used by tests, examples and benches.
     pub tests: BTreeSet<String>,
+    /// Crates used by the build script.
     pub build: BTreeSet<String>,
 }
 
@@ -52,35 +55,72 @@ impl PackageRefs {
     }
 }
 
+/// A dependency that looks unused or misplaced.
 #[derive(Debug, Clone)]
 pub struct DepFinding {
+    /// Package that declares the dependency.
     pub package: String,
     /// Name as declared in the manifest.
     pub name: String,
     /// normal | dev | build
     pub kind: String,
+    /// What is wrong with the dependency.
     pub reason: String,
 }
 
+/// A `mod` declaration without a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingMod {
+    /// File with the declaration.
     pub file: String,
+    /// Name of the module.
     pub name: String,
 }
 
+/// Unused code of a project.
 #[derive(Debug, Clone, Default)]
 pub struct UnusedReport {
+    /// Findings about dependencies.
     pub deps: Vec<DepFinding>,
     /// Unused files that are not covered by `dirs`.
     pub files: Vec<String>,
     /// Directories where no `.rs` file is reachable: `(directory, number of files)`.
     pub dirs: Vec<(String, usize)>,
+    /// Declarations without a file.
     pub missing_mods: Vec<MissingMod>,
     /// Reachable files whose text was not available (too big or unreadable).
     pub unread: Vec<String>,
 }
 
-// ---------- path helpers ----------
+/// A `mod name;` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModDecl {
+    /// Name of the module.
+    pub name: String,
+    /// Enclosing inline modules (`mod a { mod b; }` -> `["a"]`).
+    pub inline: Vec<String>,
+    /// Value of `#[path = "..."]`.
+    pub path: Option<String>,
+}
+
+/// What the text of a file says about other files.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Declarations of modules in separate files.
+    pub mods: Vec<ModDecl>,
+    /// Literal paths of `include!("...")`.
+    pub includes: Vec<String>,
+}
+
+fn kind_of(t: &TargetInfo) -> Kind {
+    if t.has_kind("custom-build") {
+        Kind::Build
+    } else if t.has_kind("test") || t.has_kind("example") || t.has_kind("bench") {
+        Kind::Tests
+    } else {
+        Kind::Runtime
+    }
+}
 
 fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map(|x| x.0).unwrap_or("")
@@ -124,37 +164,6 @@ fn module_dir(file: &str, is_root: bool) -> String {
     }
 }
 
-// ---------- parsing ----------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModDecl {
-    pub name: String,
-    /// Enclosing inline modules (`mod a { mod b; }` -> `["a"]`).
-    pub inline: Vec<String>,
-    /// Value of `#[path = "..."]`.
-    pub path: Option<String>,
-}
-
-#[derive(Debug, Default)]
-pub struct Scan {
-    pub mods: Vec<ModDecl>,
-    /// Literal paths of `include!("...")`.
-    pub includes: Vec<String>,
-}
-
-static MOD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])").expect("regex"));
-static PATH_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"#\[\s*path\s*=\s*"([^"]*)"\s*\]\s*(?:pub\s*(?:\([^)]*\))?\s*)?$"#).expect("regex")
-});
-static INCLUDE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\binclude!\s*\(\s*"([^"]+)"\s*\)"#).expect("regex"));
-static ROOT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*::").expect("regex"));
-static EXTERN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:extern\s+crate|use)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:;|as\b)").expect("regex")
-});
-
 /// Finds `mod` declarations (with the enclosing inline modules) and `include!` paths.
 pub fn scan_mods(source: &str) -> Scan {
     // structure from the text without literals, `#[path]` values from the text with them;
@@ -164,8 +173,9 @@ pub fn scan_mods(source: &str) -> Scan {
 
     let mut delims: HashMap<usize, (String, u8, Option<String>)> = HashMap::new();
     for c in MOD_RE.captures_iter(&blank) {
-        let whole = c.get(0).expect("match");
-        let delim = c.get(2).expect("delimiter");
+        let (Some(whole), Some(delim)) = (c.get(0), c.get(2)) else {
+            continue;
+        };
         let from = whole.start().saturating_sub(300);
         let before = (from..=whole.start())
             .find(|i| keep.is_char_boundary(*i))
@@ -245,7 +255,9 @@ pub fn crate_refs(source: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
 
     for c in ROOT_RE.captures_iter(&code) {
-        let m = c.get(1).expect("ident");
+        let Some(m) = c.get(1) else {
+            continue;
+        };
         // a middle segment of a longer path: preceded by `::`
         let mut j = m.start();
         while j > 0 && bytes[j - 1].is_ascii_whitespace() {
@@ -268,8 +280,6 @@ pub fn crate_refs(source: &str) -> BTreeSet<String> {
     }
     out
 }
-
-// ---------- analysis ----------
 
 /// Name under which the dependency is imported in the code.
 fn import_name(d: &DepInfo) -> String {

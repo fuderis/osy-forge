@@ -13,25 +13,72 @@ use super::{
     lang::{BuildOpts, Profile, q},
     project::{PackageInfo, TargetInfo, Workspace},
 };
+use macron::re;
 use regex::Regex;
 use std::{collections::BTreeSet, fmt::Write, sync::LazyLock};
 
+static RESULT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    re!(
+        r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out"
+    )
+});
+static FAILED_RE: LazyLock<Regex> = LazyLock::new(|| re!(r"^test (\S+) \.\.\. FAILED$"));
+
+/// The command that runs the requested Rust tests.
 #[derive(Debug, Clone)]
 pub struct RustTest {
+    /// Shell command.
     pub cmd: String,
     /// Features passed with `--features` (qualified with the package where needed).
     pub features: Vec<String>,
     /// `(package, test target)` if the name is an integration test file.
     pub test_target: Option<(String, String)>,
+    /// Remarks about how the request was understood.
     pub notes: Vec<String>,
 }
 
+/// The command that runs one example.
 #[derive(Debug, Clone)]
 pub struct ExamplePlan {
+    /// Package of the example.
     pub package: String,
+    /// Name of the example.
     pub name: String,
+    /// Shell command.
     pub cmd: String,
+    /// Features that the example requires.
     pub features: Vec<String>,
+}
+
+/// Totals of a test run.
+#[derive(Debug, Clone, Default)]
+pub struct TestSummary {
+    /// Number of test binaries that reported a result.
+    pub suites: usize,
+    /// Passed tests.
+    pub passed: usize,
+    /// Failed tests.
+    pub failed: usize,
+    /// Ignored tests.
+    pub ignored: usize,
+    /// Tests left out by the name filter.
+    pub filtered: usize,
+    /// Names of the failed tests.
+    pub failed_tests: Vec<String>,
+    /// Whether the tests did not compile.
+    pub compile_error: bool,
+}
+
+impl TestSummary {
+    /// Tests that were actually run.
+    pub fn executed(&self) -> usize {
+        self.passed + self.failed
+    }
+
+    /// Nothing matched: no test was run (and the build itself was fine).
+    pub fn nothing_ran(&self) -> bool {
+        !self.compile_error && self.executed() == 0 && self.ignored == 0
+    }
 }
 
 fn profile_flags(o: &BuildOpts) -> String {
@@ -233,38 +280,7 @@ pub fn suggestions(ws: &Workspace, name: &str) -> Vec<String> {
     out
 }
 
-// ---------- test output ----------
-
-#[derive(Debug, Clone, Default)]
-pub struct TestSummary {
-    pub suites: usize,
-    pub passed: usize,
-    pub failed: usize,
-    pub ignored: usize,
-    pub filtered: usize,
-    pub failed_tests: Vec<String>,
-    pub compile_error: bool,
-}
-
-impl TestSummary {
-    /// Tests that were actually run.
-    pub fn executed(&self) -> usize {
-        self.passed + self.failed
-    }
-
-    /// Nothing matched: no test was run (and the build itself was fine).
-    pub fn nothing_ran(&self) -> bool {
-        !self.compile_error && self.executed() == 0 && self.ignored == 0
-    }
-}
-
-static RESULT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out")
-        .expect("regex")
-});
-static FAILED_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^test (\S+) \.\.\. FAILED$").expect("regex"));
-
+/// Reads the totals from the output of `cargo test`.
 pub fn parse_summary(output: &str) -> TestSummary {
     let mut s = TestSummary::default();
     for c in RESULT_RE.captures_iter(output) {

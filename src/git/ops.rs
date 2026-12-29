@@ -1,11 +1,8 @@
 //! The git operations of the `git` tool: diff (with an LLM summary), push, tag and branch
 //! switching. The commit has its own module (`commit`): it is shared with the release.
 
-use super::refs;
-use crate::{
-    prelude::*,
-    utils::{self, cargo},
-};
+use super::{cmd, refs, version};
+use crate::prelude::*;
 
 use anylm::{
     IntoSchema, Messages, Schema,
@@ -15,7 +12,7 @@ use anylm::{
 /// Analyzes the changes of the working tree with the LLM.
 pub async fn diff(tx: &Sender<Bytes>, root: &Path) -> Result<String> {
     event!(Thinking("Checking git repository and diff..."))?;
-    let diff = utils::get_git_diff(tx, root, false).await?;
+    let diff = cmd::get_git_diff(tx, root, false).await?;
 
     event!(Thinking("Analyzing diff via LLM..."))?;
 
@@ -72,7 +69,7 @@ pub async fn push(
 
     event!(Thinking("Pushing `{branch}` to `{remote}`..."))?;
 
-    let output = utils::execute_git_push(tx, root, remote, branch, false).await?;
+    let output = cmd::execute_git_push(tx, root, remote, branch, false).await?;
     info!("Pushed `{branch}` to `{remote}` in `{}`", root.display());
 
     Ok(if output.is_empty() {
@@ -104,7 +101,7 @@ pub async fn tag(
 
     event!(Thinking("Creating tag `{tag}`..."))?;
     let remote = push.then_some("origin");
-    let status = utils::execute_git_tag(tx, root, &tag, message, remote).await?;
+    let status = cmd::execute_git_tag(tx, root, &tag, message, remote).await?;
 
     info!("Tag `{tag}` processed in `{}`", root.display());
     Ok(format!("{status}."))
@@ -117,12 +114,12 @@ pub async fn branch(
     requested: Option<String>,
     create: Option<bool>,
 ) -> Result<String> {
-    utils::ensure_git_repo(tx, root).await?;
+    cmd::ensure_git_repo(tx, root).await?;
 
     event!(Thinking("Reading branches..."))?;
-    let current = utils::current_branch(tx, root).await?;
-    let locals = utils::list_local_branches(tx, root).await?;
-    let remotes = utils::list_remote_branches(tx, root).await?;
+    let current = cmd::current_branch(tx, root).await?;
+    let locals = cmd::list_local_branches(tx, root).await?;
+    let remotes = cmd::list_remote_branches(tx, root).await?;
 
     // remote-only branches (no local branch with the same name)
     let remote_only: Vec<&(String, String)> = {
@@ -184,7 +181,7 @@ pub async fn branch(
         }
     };
 
-    if !utils::is_valid_branch_name(tx, root, &name).await? {
+    if !cmd::is_valid_branch_name(tx, root, &name).await? {
         return Err(Error::Custom(format!("`{name}` is not a valid git branch name.")).into());
     }
 
@@ -199,12 +196,12 @@ pub async fn branch(
         .map(|(r, _)| r.clone());
 
     let mode = if locals.contains(&name) {
-        utils::SwitchMode::Existing
+        cmd::SwitchMode::Existing
     } else if let Some(r) = remote_of.as_deref() {
-        utils::SwitchMode::TrackRemote(r)
+        cmd::SwitchMode::TrackRemote(r)
     } else {
         match create {
-            Some(true) => utils::SwitchMode::Create,
+            Some(true) => cmd::SwitchMode::Create,
             Some(false) => {
                 return Err(Error::Custom(format!("Branch `{name}` does not exist.")).into());
             }
@@ -220,7 +217,7 @@ pub async fn branch(
                 )?
                 .confirmed()
                 {
-                    utils::SwitchMode::Create
+                    cmd::SwitchMode::Create
                 } else {
                     return Ok("Branch switch was cancelled by the user.".to_string());
                 }
@@ -230,7 +227,7 @@ pub async fn branch(
 
     event!(Thinking("Switching to `{name}`..."))?;
 
-    let output = utils::execute_git_switch(tx, root, &name, mode).await?;
+    let output = cmd::execute_git_switch(tx, root, &name, mode).await?;
     info!("Switched to branch `{name}` in `{}`", root.display());
 
     Ok(if output.is_empty() {
@@ -251,12 +248,12 @@ pub async fn pick_release_version(
         return Ok(Some((clean_ver, "explicit parameter".to_string())));
     }
 
-    match cargo::resolve_cargo_version(tx, target_path).await? {
-        cargo::VersionResolution::Single(info) => {
+    match version::resolve_cargo_version(tx, target_path).await? {
+        version::VersionResolution::Single(info) => {
             let source = format!("`{}` ({})", info.manifest_path.display(), info.name);
             Ok(Some((info.version, source)))
         }
-        cargo::VersionResolution::Multiple(crates) => {
+        version::VersionResolution::Multiple(crates) => {
             let options: Vec<String> = crates
                 .iter()
                 .map(|c| {
@@ -281,7 +278,7 @@ pub async fn pick_release_version(
                 None => Ok(None),
             }
         }
-        cargo::VersionResolution::NoneFound => Err(Error::Custom(
+        version::VersionResolution::NoneFound => Err(Error::Custom(
             "Could not determine release version from Cargo.toml (pass `version` explicitly)."
                 .into(),
         )

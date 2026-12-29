@@ -1,6 +1,6 @@
 //! Text statistics and code-smell hints that need no compiler: big files and functions, leftovers
-//! (`dbg!`, `todo!`, TODO / TEMP / DEBUG comments), `unwrap` hot spots, `unsafe` without a
-//! `// SAFETY:` comment, duplicated and empty files, files without a module description. Every hint
+//! (`dbg!`, `todo!`, marker comments), `unwrap` without an `// INVARIANT:` comment, `unsafe`
+//! without a `// SAFETY:` comment, duplicated and empty files, files without a module description. Every hint
 //! comes with its source line. Rendered into `code-review.md` together with the other findings
 //! (the style rules live in `style`); sections without findings are left out.
 //!
@@ -33,16 +33,99 @@ const CODE_EXT: &[&str] = &[
     "cpp", "hpp", "cs", "swift", "rb", "php", "lua", "zig", "dart", "scala", "sh", "vue", "svelte",
 ];
 
+/// Words in comments that mark unfinished or temporary code, including the leftovers of temporary
+/// debugging that are easy to forget.
+pub const COMMENT_MARKERS: [&str; 6] = ["TODO", "FIXME", "HACK", "XXX", "TEMP", "DEBUG"];
+
+/// Size of a source file.
+#[derive(Debug, Clone)]
+pub struct FileStat {
+    /// Path relative to the project root.
+    pub path: String,
+    /// Number of lines of code.
+    pub lines: usize,
+}
+
+/// A function longer than `LARGE_FN_LINES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongFn {
+    /// Name of the function.
+    pub name: String,
+    /// The line of the `fn` keyword.
+    pub line: usize,
+    /// Lines from the `fn` keyword to the closing brace.
+    pub lines: usize,
+}
+
+/// Hints of one Rust file. Every list holds the line numbers (1-based, one per occurrence, in the
+/// order of the file). Inline tests and comments are not looked at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeHints {
+    /// Lines with `unwrap` / `expect` without an explained `// INVARIANT:` comment, one entry per call.
+    pub unwraps: Vec<usize>,
+    /// Lines with `panic!`, `todo!` or `unimplemented!`.
+    pub panics: Vec<usize>,
+    /// Lines with marker comments: `(line number, markers)`.
+    pub todo_lines: Vec<(usize, Vec<&'static str>)>,
+    /// Lines with `dbg!`.
+    pub dbg_macros: Vec<usize>,
+    /// `unsafe` without an explained `// SAFETY:` comment right above it.
+    pub unsafe_blocks: Vec<usize>,
+    /// Lines with `allow(dead_code)` or `allow(unused...)`.
+    pub allow_dead_code: Vec<usize>,
+    /// Functions longer than the limit.
+    pub long_fns: Vec<LongFn>,
+    /// Source text of the lines named above.
+    pub snippets: BTreeMap<usize, String>,
+}
+
+impl CodeHints {
+    /// Is there nothing to report?
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Everything that goes into `analysis.md` besides the compiler diagnostics.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Name of the project.
+    pub project: String,
+    /// Number of files.
+    pub files_total: usize,
+    /// Number of Rust files.
+    pub rust_files: usize,
+    /// Files over the line limit: `(path, lines of code)`.
+    pub large: Vec<(String, usize)>,
+    /// Hints of the code, by file.
+    pub hints: BTreeMap<String, CodeHints>,
+    /// Groups of identical files.
+    pub duplicates: Vec<Vec<String>>,
+    /// Files without content.
+    pub empty_files: Vec<String>,
+    /// Rust files without a `//!` description.
+    pub undocumented: Vec<String>,
+    /// Broken style rules by file.
+    pub style: BTreeMap<String, Vec<style::Finding>>,
+    /// Rust files that could not be parsed, so the style rules were not checked.
+    pub unparsed: Vec<String>,
+    /// Unused dependencies, files and modules.
+    pub unused: UnusedReport,
+    /// Why unused code was not looked for.
+    pub unused_note: Option<String>,
+    /// Diagnostics of the compiler.
+    pub findings: Findings,
+    /// Command that produced the diagnostics.
+    pub compiler_label: String,
+    /// Rust files that were not read (too big).
+    pub skipped_big: Vec<String>,
+}
+
+/// Is it a source file of a supported language?
 pub fn is_code_file(path: &str) -> bool {
     path.rsplit_once('.')
         .map(|(_, e)| CODE_EXT.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
-}
-
-#[derive(Debug, Clone)]
-pub struct FileStat {
-    pub path: String,
-    pub lines: usize,
 }
 
 /// A file of a `tests` directory (any level): `unwrap`, `panic!` and the like are normal there, so
@@ -63,43 +146,6 @@ pub fn large_files(files: &[FileStat], limit: usize) -> Vec<(String, usize)> {
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v
 }
-
-/// A function longer than `LARGE_FN_LINES`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LongFn {
-    pub name: String,
-    /// The line of the `fn` keyword.
-    pub line: usize,
-    /// Lines from the `fn` keyword to the closing brace.
-    pub lines: usize,
-}
-
-/// Hints of one Rust file. Every list holds the line numbers (1-based, one per occurrence, in the
-/// order of the file). Inline tests and comments are not looked at.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CodeHints {
-    pub unwraps: Vec<usize>,
-    pub panics: Vec<usize>,
-    /// Lines with marker comments: `(line number, markers)`.
-    pub todo_lines: Vec<(usize, Vec<&'static str>)>,
-    pub dbg_macros: Vec<usize>,
-    /// `unsafe` without a `// SAFETY` comment right above it.
-    pub unsafe_blocks: Vec<usize>,
-    pub allow_dead_code: Vec<usize>,
-    pub long_fns: Vec<LongFn>,
-    /// Source text of the lines named above.
-    pub snippets: BTreeMap<usize, String>,
-}
-
-impl CodeHints {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// Words in comments that mark unfinished or temporary code. `TEMP` and `DEBUG` are for the
-/// temporary debugging that is easy to forget.
-pub const COMMENT_MARKERS: [&str; 6] = ["TODO", "FIXME", "HACK", "XXX", "TEMP", "DEBUG"];
 
 /// The comment bytes of one line (everything else is a space).
 fn comment_text(raw: &str, code: &str) -> String {
@@ -125,10 +171,10 @@ pub fn comment_markers(source: &str) -> Vec<(usize, Vec<&'static str>)> {
         let text = comment_text(raw, code);
         let mut found: Vec<&'static str> = Vec::new();
         for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-            if let Some(m) = COMMENT_MARKERS.iter().find(|m| **m == word) {
-                if !found.contains(m) {
-                    found.push(m);
-                }
+            if let Some(m) = COMMENT_MARKERS.iter().find(|m| **m == word)
+                && !found.contains(m)
+            {
+                found.push(m);
             }
         }
         if !found.is_empty() {
@@ -137,8 +183,6 @@ pub fn comment_markers(source: &str) -> Vec<(usize, Vec<&'static str>)> {
     }
     out
 }
-
-// ---------- inline tests ----------
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -266,8 +310,6 @@ fn without_tests(code: &str) -> String {
     out
 }
 
-// ---------- lines of code ----------
-
 /// Lines of code of a Rust file: doc comments (`///`, `//!`, `/** */`) and inline tests are not
 /// counted, everything else (code, blank lines, plain comments) is.
 pub fn code_lines(source: &str) -> usize {
@@ -305,8 +347,6 @@ pub fn code_lines(source: &str) -> usize {
     }
     count
 }
-
-// ---------- long functions ----------
 
 /// Functions with more than `limit` lines (from the `fn` keyword to the closing brace). `code` has
 /// no comments and no literals. Declarations without a body (traits, `extern`) are skipped; a
@@ -383,8 +423,6 @@ pub fn long_functions(code: &str, limit: usize) -> Vec<LongFn> {
     out
 }
 
-// ---------- hints ----------
-
 /// The comment text of a line, if the line is a comment: the text after `//`, `///`, `//!`, `/*`.
 fn comment_body(line: &str) -> Option<&str> {
     let t = line.trim();
@@ -400,26 +438,59 @@ fn comment_body(line: &str) -> Option<&str> {
     None
 }
 
-/// Does a comment block (`// SAFETY: ...`, or `/// # Safety` for an `unsafe fn`) end right above the
-/// line `idx`? Attributes between the comment and the code are allowed, a blank line is not.
-pub fn has_safety_comment(lines: &[&str], idx: usize) -> bool {
-    let mut in_comment = false;
-    let mut j = idx;
-    while j > 0 {
-        j -= 1;
-        let t = lines[j].trim();
-        match comment_body(t) {
-            Some(body) => {
-                in_comment = true;
-                if body.to_ascii_uppercase().starts_with("SAFETY") || body.starts_with("# Safety") {
+/// Is the code on the line `idx` justified by a comment `// <marker>: <why>` right above its
+/// statement? `code` holds the same lines without comments and literals. The comment may stand above
+/// any line of a statement that spans several lines. Attributes are allowed between the comment and
+/// the code, a blank line is not. A marker without an explanation does not count.
+pub fn is_justified(raw: &[&str], code: &[&str], idx: usize, marker: &str) -> bool {
+    let mut start = idx;
+    while start > 0 && continues(raw, code, start) {
+        start -= 1;
+    }
+    explained_above(raw, start, marker)
+}
+
+/// Does the statement of line `idx` begin on an earlier line?
+fn continues(raw: &[&str], code: &[&str], idx: usize) -> bool {
+    let above = raw.get(idx - 1).map_or("", |l| l.trim());
+    if above.is_empty() || comment_body(above).is_some() {
+        return false;
+    }
+    let line = code.get(idx).map_or("", |l| l.trim_start());
+    let above = code.get(idx - 1).map_or("", |l| l.trim_end());
+    line.starts_with(['.', '?']) || !above.ends_with([';', '{', '}', ','])
+}
+
+/// Does the comment block right above line `idx` name the marker and say something after it?
+/// For `SAFETY` the `/// # Safety` section of an `unsafe fn` counts as well.
+fn explained_above(raw: &[&str], idx: usize, marker: &str) -> bool {
+    // text of the block below the line that is looked at
+    let mut explained = false;
+    for line in raw.iter().take(idx).rev() {
+        let Some(body) = comment_body(line.trim()) else {
+            break;
+        };
+        let upper = body.to_ascii_uppercase();
+        let rest = upper.strip_prefix(marker).or_else(|| {
+            upper
+                .strip_prefix("# SAFETY")
+                .filter(|_| marker == "SAFETY")
+        });
+        match rest {
+            Some(rest) if !rest.starts_with(char::is_alphanumeric) => {
+                if explained || has_words(rest) {
                     return true;
                 }
             }
-            None if !in_comment && t.starts_with("#[") => {}
-            None => break,
+            _ => explained |= has_words(body),
         }
     }
     false
+}
+
+/// Is there any text besides punctuation?
+fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
 }
 
 /// Line numbers of the occurrences of the `needles` (one number per occurrence).
@@ -427,7 +498,7 @@ fn lines_of(code: &str, needles: &[&str]) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, line) in code.lines().enumerate() {
         let n: usize = needles.iter().map(|s| line.matches(s).count()).sum();
-        out.extend(std::iter::repeat(i + 1).take(n));
+        out.extend(std::iter::repeat_n(i + 1, n));
     }
     out
 }
@@ -440,10 +511,15 @@ pub fn code_hints(path: &str, source: &str) -> CodeHints {
     let code = without_tests(&source::strip(source, true));
     let raw: Vec<&str> = source.lines().collect();
 
-    let unsafe_blocks = lines_of(&code, &["unsafe {", "unsafe fn", "unsafe impl"])
-        .into_iter()
-        .filter(|n| !has_safety_comment(&raw, n - 1))
-        .collect();
+    let code_lines: Vec<&str> = code.lines().collect();
+    let unjustified = |needles: &[&str], marker: &str| -> Vec<usize> {
+        lines_of(&code, needles)
+            .into_iter()
+            .filter(|n| !is_justified(&raw, &code_lines, n - 1, marker))
+            .collect()
+    };
+    let unsafe_blocks = unjustified(&["unsafe {", "unsafe fn", "unsafe impl"], "SAFETY");
+    let unwraps = unjustified(&[".unwrap()", ".expect("], "INVARIANT");
 
     let prelude = path == "src/prelude.rs" || path.ends_with("/src/prelude.rs");
     let allows = if prelude {
@@ -453,7 +529,7 @@ pub fn code_hints(path: &str, source: &str) -> CodeHints {
     };
 
     let mut hints = CodeHints {
-        unwraps: lines_of(&code, &[".unwrap()", ".expect("]),
+        unwraps,
         panics: lines_of(&code, &["panic!(", "todo!(", "unimplemented!("]),
         todo_lines,
         dbg_macros: lines_of(&code, &["dbg!("]),
@@ -493,29 +569,6 @@ pub fn duplicates(files: &[(String, &str)], min_lines: usize) -> Vec<Vec<String>
         .collect();
     groups.sort();
     groups
-}
-
-/// Everything that goes into `analysis.md` besides the compiler diagnostics.
-#[derive(Debug, Default)]
-pub struct Report {
-    pub project: String,
-    pub files_total: usize,
-    pub rust_files: usize,
-    pub large: Vec<(String, usize)>,
-    pub hints: BTreeMap<String, CodeHints>,
-    pub duplicates: Vec<Vec<String>>,
-    pub empty_files: Vec<String>,
-    pub undocumented: Vec<String>,
-    /// Broken style rules by file.
-    pub style: BTreeMap<String, Vec<style::Finding>>,
-    /// Rust files that could not be parsed, so the style rules were not checked.
-    pub unparsed: Vec<String>,
-    pub unused: UnusedReport,
-    pub unused_note: Option<String>,
-    pub findings: Findings,
-    pub compiler_label: String,
-    /// Rust files that were not read (too big).
-    pub skipped_big: Vec<String>,
 }
 
 /// A `###` subsection with a line about its rule; nothing if there are no items.
@@ -629,6 +682,7 @@ pub fn problem_count(r: &Report) -> usize {
         + r.style.values().map(Vec::len).sum::<usize>()
 }
 
+/// Renders the report; `max` limits the entries of every list.
 pub fn render(r: &Report, max: usize) -> String {
     let mut md = format!("# Code review of `{}`\n\n", r.project);
     let header = md.len();
@@ -752,9 +806,9 @@ pub fn render(r: &Report, max: usize) -> String {
     // ---- hints ----
     let hints = [
         (
-            "Many `unwrap` / `expect` calls",
-            "Each one can crash the program: return the error with `?` instead.",
-            snippets(&r.hints, |h| h.unwraps.clone(), 5),
+            "`unwrap` / `expect` without `// INVARIANT:`",
+            "Each one can crash the program: return the error with `?`. Keep a call only if it cannot fail, and explain why in `// INVARIANT: ...` right above it. Never write the comment just to pass this check: if you can neither fix it nor prove it, leave it and tell the human.",
+            snippets(&r.hints, |h| h.unwraps.clone(), 1),
         ),
         (
             "Panicking macros",
@@ -773,7 +827,7 @@ pub fn render(r: &Report, max: usize) -> String {
         ),
         (
             "`unsafe` without `// SAFETY:`",
-            "The compiler cannot verify `unsafe`: state why it is sound.",
+            "The compiler cannot verify `unsafe`: explain in `// SAFETY: ...` why it is sound, the marker alone does not count. Never write the comment just to pass this check: if you can neither fix it nor prove it, leave it and tell the human.",
             snippets(&r.hints, |h| h.unsafe_blocks.clone(), 1),
         ),
         (
@@ -1077,9 +1131,10 @@ fn f() {
     #[test]
     fn hints_show_the_code_not_a_count() {
         let src = "fn f() {\n    dbg!(1);\n}\n";
-        let mut r = Report::default();
-        r.hints
-            .insert("src/a.rs".into(), code_hints("src/a.rs", src));
+        let r = Report {
+            hints: [("src/a.rs".into(), code_hints("src/a.rs", src))].into(),
+            ..Default::default()
+        };
         let md = render(&r, 40);
         assert!(md.contains("- `src/a.rs:2` `dbg!(1);`"), "{md}");
         assert!(!md.contains("times"), "{md}");
@@ -1245,9 +1300,11 @@ mod tests {
 
     #[test]
     fn every_block_explains_its_rule() {
-        let mut r = Report::default();
-        r.empty_files = vec!["src/empty.rs".into()];
-        r.large = vec![("src/big.rs".into(), 900)];
+        let r = Report {
+            empty_files: vec!["src/empty.rs".into()],
+            large: vec![("src/big.rs".into(), 900)],
+            ..Default::default()
+        };
         let md = render(&r, 40);
         assert!(
             md.contains(&format!(
@@ -1259,5 +1316,46 @@ mod tests {
             md.contains("### Empty files\n\nThey are only noise"),
             "{md}"
         );
+    }
+
+    #[test]
+    fn every_unwrap_needs_an_explained_invariant() {
+        let src = r#"fn f() {
+    a().unwrap();
+    // INVARIANT: the list was checked to be non-empty
+    b().unwrap();
+    // INVARIANT
+    c().unwrap();
+    // INVARIANT:
+    d().unwrap();
+    // INVARIANT:
+    // the map is filled in `new`
+    e().expect("x");
+    // INVARIANT: the pattern is a literal
+    static_value()
+        .parse::<u8>()
+        .unwrap();
+    // INVARIANT: covers one statement only
+    g().unwrap();
+    h().unwrap();
+    // INVARIANT: a blank line breaks it
+
+    i().unwrap();
+    // INVARIANTS differ
+    j().unwrap();
+    // INVARIANT: the call is wrapped
+    let x =
+        k().unwrap();
+    // SAFETY
+    unsafe { l() };
+    // SAFETY:
+    unsafe { m() };
+    // SAFETY: `m` has no preconditions
+    unsafe { n() };
+}
+"#;
+        let h = code_hints("src/a.rs", src);
+        assert_eq!(h.unwraps, [2, 6, 8, 18, 21, 23]);
+        assert_eq!(h.unsafe_blocks, [28, 30]);
     }
 }

@@ -17,6 +17,7 @@ pub mod config;
 pub mod error;
 pub mod prelude;
 pub mod utils;
+pub mod workspace;
 
 pub mod forge;
 pub mod git;
@@ -43,7 +44,7 @@ async fn main() -> Result<()> {
     Logger::init(path!("$state$/logs"), 1000).await?;
 
     // handle arguments
-    Commands::new()
+    let result = Commands::new()
         .meta(pkg_meta!())
         .hide_cmd("serve", "Runs the agent server", serve)
         .cmd(
@@ -55,7 +56,10 @@ async fn main() -> Result<()> {
             },
         )
         .run()
-        .await
+        .await;
+
+    Logger::flush().await;
+    result
 }
 
 async fn serve(_: CommandContext) -> Result<()> {

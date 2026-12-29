@@ -2,10 +2,10 @@
 //! through the agent's Script event (`Dialog::silent_script`), the agent itself touches nothing.
 
 use super::{
-    lang::{self, Logged, shell_quote},
-    project::{self, IgnoreRules, Workspace, is_hard_excluded, is_vcs_or_build},
+    lang::{self, Logged},
+    project::{self, IgnoreRules, OUT_DIR, Workspace, is_hard_excluded, is_vcs_or_build},
 };
-use crate::prelude::*;
+use crate::{prelude::*, utils::shell_quote};
 
 /// Max files per `cat` script.
 const READ_BATCH: usize = 40;
@@ -17,6 +17,37 @@ const HEAD_BATCH: usize = 150;
 const COUNT_BATCH: usize = 400;
 /// Max size of one heredoc chunk when writing a file.
 const WRITE_CHUNK: usize = 48 * 1024;
+
+const LIST_SCRIPT: &str = r#"if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo '#git'
+  IGN=$(mktemp 2>/dev/null || echo "/tmp/forge_ign_$$")
+  git ls-files -z -ci --exclude-standard 2>/dev/null | tr '\0' '\n' > "$IGN"
+  git ls-files -z -co --exclude-standard 2>/dev/null | tr '\0' '\n' | grep -vxF -f "$IGN" | tr '\n' '\0' | xargs -0 -r wc -c 2>/dev/null
+  rm -f "$IGN"
+else
+  echo '#find'
+  find . -type f -not -path '*/target/*' -not -path '*/.git/*' -not -path '*/node_modules/*' -exec wc -c {} + 2>/dev/null
+fi
+echo '#end'
+exit 0
+"#;
+
+/// A file of the project on the client.
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    /// Relative to the root, `/`-separated.
+    pub path: String,
+    /// Size in bytes.
+    pub bytes: u64,
+}
+
+/// The files of the project.
+pub struct FileList {
+    /// Files sorted by path.
+    pub files: Vec<FileEntry>,
+    /// Listed with `git ls-files` (so `.gitignore` is applied by git itself).
+    pub via_git: bool,
+}
 
 /// A unique, shell-safe marker (heredoc delimiters, output separators).
 fn marker(prefix: &str) -> String {
@@ -69,35 +100,6 @@ pub async fn run_logged(
         .into()
     })
 }
-
-// ---------- listing ----------
-
-#[derive(Debug, Clone)]
-pub struct FileEntry {
-    /// Relative to the root, `/`-separated.
-    pub path: String,
-    pub bytes: u64,
-}
-
-pub struct FileList {
-    pub files: Vec<FileEntry>,
-    /// Listed with `git ls-files` (so `.gitignore` is applied by git itself).
-    pub via_git: bool,
-}
-
-const LIST_SCRIPT: &str = r#"if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  echo '#git'
-  IGN=$(mktemp 2>/dev/null || echo "/tmp/forge_ign_$$")
-  git ls-files -z -ci --exclude-standard 2>/dev/null | tr '\0' '\n' > "$IGN"
-  git ls-files -z -co --exclude-standard 2>/dev/null | tr '\0' '\n' | grep -vxF -f "$IGN" | tr '\n' '\0' | xargs -0 -r wc -c 2>/dev/null
-  rm -f "$IGN"
-else
-  echo '#find'
-  find . -type f -not -path '*/target/*' -not -path '*/.git/*' -not -path '*/node_modules/*' -exec wc -c {} + 2>/dev/null
-fi
-echo '#end'
-exit 0
-"#;
 
 /// `  <number> <path>` -> `(number, path)`.
 fn split_counted(line: &str) -> Option<(u64, &str)> {
@@ -187,8 +189,6 @@ pub async fn count_lines(
     }
     Ok(out)
 }
-
-// ---------- reading ----------
 
 /// Groups files into read batches limited by file count and total size.
 pub fn plan_batches(files: &[FileEntry]) -> Vec<Vec<String>> {
@@ -352,7 +352,18 @@ pub async fn read_heads(
     Ok(out)
 }
 
-// ---------- writing ----------
+/// The shell line that keeps the generated reports out of git: a `.gitignore` in their directory
+/// that ignores every file of it, itself included. An existing one is left alone.
+fn ignore_reports(rel_path: &str) -> String {
+    let inside = rel_path
+        .strip_prefix(OUT_DIR)
+        .is_some_and(|rest| rest.starts_with('/'));
+    if inside {
+        format!("[ -e {OUT_DIR}/.gitignore ] || printf '*\\n' > {OUT_DIR}/.gitignore\n")
+    } else {
+        String::new()
+    }
+}
 
 /// Writes `content` to `rel_path` (relative to `root`) in heredoc chunks. Creates the directories.
 pub async fn write_file(
@@ -378,8 +389,14 @@ pub async fn write_file(
 
     for (i, chunk) in chunk_text(content, WRITE_CHUNK).into_iter().enumerate() {
         let op = if i == 0 { ">" } else { ">>" };
-        let script =
-            format!("mkdir -p {dir_q} || exit 1\ncat {op} {file_q} <<'{delim}'\n{chunk}{delim}\n");
+        let ignore = if i == 0 {
+            ignore_reports(rel_path)
+        } else {
+            String::new()
+        };
+        let script = format!(
+            "mkdir -p {dir_q} || exit 1\n{ignore}cat {op} {file_q} <<'{delim}'\n{chunk}{delim}\n"
+        );
         let res = sh(tx, root, &script).await?;
         if !res.success {
             return Err(Error::Custom(format!(
@@ -432,8 +449,6 @@ fn chunk_text(text: &str, limit: usize) -> Vec<String> {
         })
         .collect()
 }
-
-// ---------- cargo ----------
 
 /// `cargo metadata` of the project (`Err` if cargo is missing or the manifest is broken).
 pub async fn cargo_metadata(tx: &Sender<Bytes>, root: &Path) -> Result<Workspace> {

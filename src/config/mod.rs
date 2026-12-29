@@ -5,7 +5,7 @@ use crate::prelude::*;
 use anylm::options::Options;
 use atoman::Config;
 
-const DIFF_PROMPT: &'static str = "\
+const DIFF_PROMPT: &str = "\
 You are an expert code reviewer and system developer. Your task is to analyze the provided `git diff` and write a clear, highly concise summary of changes.
 
 Guidelines:
@@ -50,6 +50,38 @@ pub struct LLMOptions {
     pub embeddings: Options,
 }
 
+impl LLMOptions {
+    /// System prompt that writes commit messages for a diff.
+    pub fn diff_prompt(&self) -> &str {
+        self.diff_prompt.trim()
+    }
+    /// Instruction that asks for the commit message variants.
+    pub fn commit_prompt(&self) -> &str {
+        self.commit_prompt.trim()
+    }
+
+    /// Options of the model request that reads the diff.
+    pub fn diff_options(&self) -> Options {
+        self.completions.clone().temperature(self.diff_temperature)
+    }
+    /// Options of the model request that writes the commit messages.
+    pub fn commit_options(&self) -> Options {
+        self.completions
+            .clone()
+            .temperature(self.commit_temperature)
+    }
+
+    /// Options of the completions requests.
+    pub fn completions_options(&self) -> Options {
+        self.completions.clone()
+    }
+
+    /// Options of the embeddings requests.
+    pub fn embeddings_options(&self) -> Options {
+        self.embeddings.clone()
+    }
+}
+
 impl Default for LLMOptions {
     fn default() -> Self {
         Self {
@@ -72,34 +104,9 @@ impl Default for LLMOptions {
     }
 }
 
-impl LLMOptions {
-    pub fn diff_prompt(&self) -> &str {
-        self.diff_prompt.trim()
-    }
-    pub fn commit_prompt(&self) -> &str {
-        self.commit_prompt.trim()
-    }
-
-    pub fn diff_options(&self) -> Options {
-        self.completions.clone().temperature(self.diff_temperature)
-    }
-    pub fn commit_options(&self) -> Options {
-        self.completions
-            .clone()
-            .temperature(self.commit_temperature)
-    }
-
-    pub fn completions_options(&self) -> Options {
-        self.completions.clone()
-    }
-
-    pub fn embeddings_options(&self) -> Options {
-        self.embeddings.clone()
-    }
-}
-
 /// Agent configuration.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, Config)]
 pub struct Config {
+    /// Language models used by the agent.
     pub llm: LLMOptions,
 }

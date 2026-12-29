@@ -1,9 +1,18 @@
+//! Git commands run on the client machine.
+
 use crate::prelude::*;
+use crate::utils::shell_quote;
 
 const DIFF_EXCLUDES: &str = "':(exclude)Cargo.lock'";
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// How to perform a branch switch.
+pub enum SwitchMode<'a> {
+    /// Switch to an existing local branch.
+    Existing,
+    /// Create a new branch from the current HEAD and switch to it.
+    Create,
+    /// Create a local branch tracking `<remote>/<name>` and switch to it.
+    TrackRemote(&'a str),
 }
 
 async fn run_git(tx: &Sender<Bytes>, path: &Path, git_args: &str) -> Result<CommandResult> {
@@ -337,16 +346,6 @@ pub async fn is_valid_branch_name(tx: &Sender<Bytes>, path: &Path, name: &str) -
     )
     .await?;
     Ok(res.success)
-}
-
-/// How to perform a branch switch.
-pub enum SwitchMode<'a> {
-    /// Switch to an existing local branch.
-    Existing,
-    /// Create a new branch from the current HEAD and switch to it.
-    Create,
-    /// Create a local branch tracking `<remote>/<name>` and switch to it.
-    TrackRemote(&'a str),
 }
 
 /// Switches to the branch `name`.

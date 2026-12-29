@@ -20,17 +20,26 @@
   * `tag` — a version tag (given, or from `Cargo.toml`), optionally pushed.
   * `branch` — switch to a branch, create it, or pick one from a list of local and remote branches.
 * **forge** — project tools for Rust (full support) and other languages (build / test), plus the release (`osy forge <tool>`):
-  * `scan` — architecture: cargo workspace (crates, versions of their dependencies, features, targets) and a file tree with the first line of the `//!` comment of every Rust file. Written to `docs/forge/project-tree.md`.
+  * `scan` — architecture: an overview of the cargo workspace, then a section per crate (separated by `---`) with its metadata, targets, features, dependencies and its own file tree with the first line of the `//!` comment of every Rust file. Written to `docs/forge/project-tree.md`.
+  * `standard` — how to write code in the project: the recommended architecture and the rules of `check`. Written to `docs/forge/code-standard.md`, so an AI can read it before writing code. Guides to the crates it relies on: [atoman](docs/atoman.md), [macron](docs/macron.md).
   * `check` — `cargo check` / `clippy` diagnostics, unused files, modules and dependencies, files over 1500 lines of code (doc comments and inline tests are not counted), functions over 350 lines, and the style rules:
     * public structs, enums, unions, traits, type aliases, functions and struct fields need a doc comment (an empty `///` or `/// TODO` does not count);
     * no `struct` / `enum` / `union` inside of `src/utils`;
     * item order: imports, `type`, `const`, `static`, types (each followed by its `impl` blocks, trait impls below the inherent ones), impls of external types, functions, inline tests.
 
-    Also `unwrap` / `panic!` / `dbg!` hot spots, `unsafe` without a `// SAFETY:` comment above it, `allow(dead_code)` / `allow(unused...)` (`allow(unused_imports)` is fine in `src/prelude.rs`), marker comments (`TODO`, `FIXME`, `HACK`, `XXX`, `TEMP`, `DEBUG`), identical and empty files. Findings come with the file, line and source line; sections without findings are left out. The `tests/` directories and inline tests (`#[cfg(test)]`, `#[test]`) are not checked, except for the place of inline tests. Written to `docs/forge/code-review.md`.
+    Also `unwrap` / `expect` without a `// INVARIANT: <why>` comment above the statement, `unsafe` without a `// SAFETY: <why>` comment (a marker without an explanation does not count), `panic!` / `dbg!` hot spots, `allow(dead_code)` / `allow(unused...)` (`allow(unused_imports)` is fine in `src/prelude.rs`), marker comments (`TODO`, `FIXME`, `HACK`, `XXX`, `TEMP`, `DEBUG`), identical and empty files. Findings come with the file, line and source line; sections without findings are left out. The `tests/` directories and inline tests (`#[cfg(test)]`, `#[test]`) are not checked, except for the place of inline tests. Written to `docs/forge/code-review.md`.
+
+    The reports get a `docs/forge/.gitignore` with `*`, so they stay out of git.
   * `backup` — `<project>-<datetime>.zip` of the project files (without `target` and everything from `.gitignore`) into `dest` (`~/Backups` by default).
   * `release` — remote (GitHub or GitLab; offers to add one) and version first, then all tests, then a `--release` build of the whole project; only if both pass the changes are committed, the branch is pushed (upstream is set when needed) and the version tag is created and pushed.
 
   Everything is `.gitignore`-aware. The agent never touches the file system or spawns processes itself: all of it goes through client-side scripts. The logic lives in modules independent of the agent runtime, covered by inline tests.
+* **workspace** — the user's project and scripts (`osy workspace <tool>`), through `Event::Workspace`: the CLI checks and runs every request.
+  * `stat`, `list`, `glob`, `grep`, `read` — look at files; `read` returns numbered lines, or bytes as base64.
+  * `write`, `edit`, `patch`, `mkdir`, `copy`, `move`, `remove` — change files (logged in `.osy/`). `.git` and `.osy` are not changed; removing a whole directory asks the user.
+  * `shell`, `python` — scripts in the working directory, guarded by the CLI. `sudo` is asked only when a shell script says `sudo` itself.
+
+  The skill refuses `..` after a directory name and drops trailing slashes: older CLIs could be led around their checks through a symlink that way.
 
 ---
 

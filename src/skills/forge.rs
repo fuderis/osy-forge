@@ -1,11 +1,13 @@
+//! The `forge` skill: parameters and handlers of its tools.
+
 use crate::{
     forge::{
-        self,
+        self, architecture,
         diag::Findings,
         io,
         lang::{self},
-        project::{self, OUT_DIR},
-        run, source,
+        project::OUT_DIR,
+        run, source, standard,
         stats::{self, FileStat},
         style, unused,
     },
@@ -23,12 +25,21 @@ const MAX_RS_BYTES: u64 = 400 * 1024;
 const MAX_RS_FILES: usize = 4000;
 // ---------- parameters ----------
 
+/// Parameters of the `scan` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct ScanAction {
     /// Optional target project directory path. Defaults to current working path if omitted.
     pub path: Option<String>,
 }
 
+/// Parameters of the `standard` tool.
+#[derive(Debug, Deserialize, Schema)]
+pub struct StandardAction {
+    /// Optional target project directory path. Defaults to current working path if omitted.
+    pub path: Option<String>,
+}
+
+/// Parameters of the `check` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct CheckAction {
     /// Optional target project directory path. Defaults to current working path if omitted.
@@ -39,6 +50,7 @@ pub struct CheckAction {
     pub max_items: Option<u32>,
 }
 
+/// Parameters of the `backup` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct BackupAction {
     /// Optional target project directory path. Defaults to current working path if omitted.
@@ -49,6 +61,7 @@ pub struct BackupAction {
     pub include_git: Option<bool>,
 }
 
+/// Parameters of a build.
 #[derive(Debug, Deserialize, Schema)]
 pub struct BuildAction {
     /// Optional target project directory path. Defaults to current working path if omitted.
@@ -73,6 +86,7 @@ pub struct BuildAction {
     pub args: Option<Vec<String>>,
 }
 
+/// Parameters of a test run.
 #[derive(Debug, Deserialize, Schema)]
 pub struct TestAction {
     /// Optional target project directory path. Defaults to current working path if omitted.
@@ -97,6 +111,7 @@ pub struct TestAction {
     pub args: Option<Vec<String>>,
 }
 
+/// Parameters of the `release` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct ReleaseAction {
     /// Optional target project directory path. Defaults to current working path if omitted.
@@ -130,6 +145,7 @@ fn clip_answer(md: &str, saved: &str) -> String {
 
 // ---------- scan ----------
 
+/// Writes the architecture of the project.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Result<()> {
     let ToolQuery {
@@ -201,22 +217,10 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
         md.push_str("- Not a git repository: `.gitignore` of the root was applied by the agent, `target`, `.git` and `node_modules` are skipped.\n");
     }
 
-    if let Some(ws) = &ws {
-        md.push_str("\n## Cargo workspace\n\n");
-        md.push_str(&project::render_workspace(ws, 60));
-    }
-
-    md.push_str("\n## File tree\n\n");
     md.push_str(&format!(
-        "Descriptions are the first lines of the `//!` comments ({described} of {} Rust files have one).\n\n```text\n",
-        rs_files.len()
+        "\nDescriptions in the file trees are the first lines of the `//!` comments ({described} of {rs_count} Rust files have one).\n"
     ));
-    md.push_str(&source::render_tree(
-        &name,
-        &tree_files,
-        &source::TreeOptions::default(),
-    ));
-    md.push_str("```\n");
+    md.push_str(&architecture::render(&name, ws.as_ref(), &tree_files, 60));
 
     event!(Thinking(
         "Writing the report to `{OUT_DIR}/project-tree.md`..."
@@ -230,8 +234,35 @@ pub async fn handle_scan(tx: Sender<Bytes>, query: ToolQuery<ScanAction>) -> Res
     Ok(())
 }
 
+// ---------- standard ----------
+
+/// Writes the code standard into the project and answers with it.
+#[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
+pub async fn handle_standard(tx: Sender<Bytes>, query: ToolQuery<StandardAction>) -> Result<()> {
+    let ToolQuery {
+        current_path,
+        payload,
+        ..
+    } = query;
+    let root = utils::resolve_target_path(payload.path, current_path)?;
+    let _guard = forge::guard(&root).await?;
+
+    event!(Thinking(
+        "Writing the code standard to `{OUT_DIR}/code-standard.md`..."
+    ))?;
+    let md = standard::render();
+    let file = format!("{OUT_DIR}/code-standard.md");
+    io::write_file(&tx, &root, &file, &forge::with_notice("standard", &md)).await?;
+    info!("Code standard written: `{}`", root.display());
+
+    let answer = clip_answer(&md, &file);
+    event!(Answer(answer))?;
+    Ok(())
+}
+
 // ---------- check ----------
 
+/// Analyzes the project and writes the review.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_check(tx: Sender<Bytes>, query: ToolQuery<CheckAction>) -> Result<()> {
     let ToolQuery {
@@ -430,6 +461,7 @@ pub async fn handle_check(tx: Sender<Bytes>, query: ToolQuery<CheckAction>) -> R
 
 // ---------- backup ----------
 
+/// Archives the project.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_backup(tx: Sender<Bytes>, query: ToolQuery<BackupAction>) -> Result<()> {
     let ToolQuery {
@@ -507,6 +539,7 @@ pub async fn handle_backup(tx: Sender<Bytes>, query: ToolQuery<BackupAction>) ->
 
 // ---------- release ----------
 
+/// Runs the release: check, test, commit, tag and push.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_release(tx: Sender<Bytes>, query: ToolQuery<ReleaseAction>) -> Result<()> {
     let ToolQuery {

@@ -8,14 +8,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// One diagnostic of the compiler or of clippy.
 #[derive(Debug, Clone)]
 pub struct Diag {
+    /// File of the primary span.
     pub file: String,
+    /// Line of the primary span, counted from 1.
     pub line: u32,
+    /// Column of the primary span, counted from 1.
     pub col: u32,
     /// error | warning
     pub level: String,
+    /// Code of the error or lint, empty if the diagnostic has none.
     pub code: String,
+    /// Text of the diagnostic.
     pub message: String,
     /// Source line of the primary span.
     pub snippet: String,
@@ -25,14 +31,19 @@ pub struct Diag {
     pub autofix: bool,
 }
 
+/// The result of running the compiler over a project.
 #[derive(Debug, Clone, Default)]
 pub struct Findings {
+    /// Whether the compiler was run at all.
     pub ran: bool,
+    /// Why it was not run, or what else the reader should know.
     pub note: Option<String>,
+    /// Errors and warnings reported by the compiler.
     pub diagnostics: Vec<Diag>,
 }
 
 impl Findings {
+    /// Findings of a run that did not happen, with the reason.
     pub fn skipped(note: &str) -> Self {
         Self {
             ran: false,
@@ -41,6 +52,7 @@ impl Findings {
         }
     }
 
+    /// Number of errors.
     pub fn errors(&self) -> usize {
         self.diagnostics
             .iter()
@@ -48,9 +60,17 @@ impl Findings {
             .count()
     }
 
+    /// Number of warnings.
     pub fn warnings(&self) -> usize {
         self.diagnostics.len() - self.errors()
     }
+}
+
+/// Diagnostics with the same `(level, file, code, message)` collapsed into one entry.
+struct Group<'a> {
+    first: &'a Diag,
+    lines: Vec<u32>,
+    autofix: bool,
 }
 
 /// Parses the `compiler-message` lines of cargo's JSON output.
@@ -158,13 +178,6 @@ pub fn parse_messages(stdout: &str, root: &Path, workspace_root: &Path) -> Vec<D
     let rank = |l: &str| if l == "error" { 0 } else { 1 };
     out.sort_by(|a, b| (rank(&a.level), &a.file, a.line).cmp(&(rank(&b.level), &b.file, b.line)));
     out
-}
-
-/// Diagnostics with the same `(level, file, code, message)` collapsed into one entry.
-struct Group<'a> {
-    first: &'a Diag,
-    lines: Vec<u32>,
-    autofix: bool,
 }
 
 fn group<'a>(diags: &'a [&'a Diag]) -> Vec<Group<'a>> {

@@ -9,7 +9,7 @@ use syn::{
 /// Longer source snippets are cut.
 const SNIPPET_CHARS: usize = 100;
 /// Names of the ordered groups of items, in the order they must appear in.
-const GROUPS: [&str; 8] = [
+pub(super) const GROUPS: [&str; 8] = [
     "imports",
     "type aliases",
     "constants",
@@ -217,7 +217,7 @@ pub fn snippet(line: &str) -> String {
     }
 }
 
-/// Is there a doc comment with real text? Empty lines and `TODO` notes do not count.
+/// Is there a doc comment with real text? Empty lines and "to do" notes do not count.
 fn is_documented(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
         let Meta::NameValue(nv) = &a.meta else {

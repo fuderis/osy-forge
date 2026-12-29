@@ -1,3 +1,5 @@
+//! The `git` skill: diff, commit, push, tag and branch.
+
 use crate::{
     git::{commit, ops},
     prelude::*,
@@ -5,18 +7,21 @@ use crate::{
 
 use anylm::Schema;
 
+/// Parameters of the `diff` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct DiffAction {
     /// Optional target repository directory path. Defaults to current working path if omitted.
     pub path: Option<String>,
 }
 
+/// Parameters of the `commit` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct CommitAction {
     /// Optional target repository directory path. Defaults to current working path if omitted.
     pub path: Option<String>,
 }
 
+/// Parameters of the `push` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct PushAction {
     /// Optional target repository directory path. Defaults to current working path if omitted.
@@ -27,6 +32,7 @@ pub struct PushAction {
     pub remote: Option<String>,
 }
 
+/// Parameters of the `tag` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct TagAction {
     /// Optional target repository directory path. Defaults to current working path if omitted.
@@ -39,6 +45,7 @@ pub struct TagAction {
     pub push: Option<bool>,
 }
 
+/// Parameters of the `branch` tool.
 #[derive(Debug, Deserialize, Schema)]
 pub struct BranchAction {
     /// Optional target repository directory path. Defaults to current working path if omitted.
@@ -49,6 +56,7 @@ pub struct BranchAction {
     pub create: Option<bool>,
 }
 
+/// Shows the changes of the repository.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Result<()> {
     let ToolQuery {
@@ -63,6 +71,7 @@ pub async fn handle_diff(tx: Sender<Bytes>, query: ToolQuery<DiffAction>) -> Res
     Ok(())
 }
 
+/// Commits the changes with a message chosen by the user.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_commit(tx: Sender<Bytes>, query: ToolQuery<CommitAction>) -> Result<()> {
     let ToolQuery {
@@ -78,6 +87,7 @@ pub async fn handle_commit(tx: Sender<Bytes>, query: ToolQuery<CommitAction>) ->
     Ok(())
 }
 
+/// Pushes the current HEAD.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_push(tx: Sender<Bytes>, query: ToolQuery<PushAction>) -> Result<()> {
     let ToolQuery {
@@ -98,6 +108,7 @@ pub async fn handle_push(tx: Sender<Bytes>, query: ToolQuery<PushAction>) -> Res
     Ok(())
 }
 
+/// Creates a tag.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_tag(tx: Sender<Bytes>, query: ToolQuery<TagAction>) -> Result<()> {
     let ToolQuery {
@@ -119,6 +130,7 @@ pub async fn handle_tag(tx: Sender<Bytes>, query: ToolQuery<TagAction>) -> Resul
     Ok(())
 }
 
+/// Lists, creates or switches branches.
 #[log(path = %query.payload.path.as_deref().unwrap_or("default"))]
 pub async fn handle_branch(tx: Sender<Bytes>, query: ToolQuery<BranchAction>) -> Result<()> {
     let ToolQuery {

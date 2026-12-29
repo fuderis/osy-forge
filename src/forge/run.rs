@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     git::{
+        cmd as git_cmd,
         commit::{self, RemoteResolution},
         ops, refs,
     },
@@ -431,7 +432,7 @@ pub async fn run_compiler(
         let excl: String = ws
             .ignored
             .iter()
-            .map(|n| format!(" --exclude {}", lang::shell_quote(n)))
+            .map(|n| format!(" --exclude {}", utils::shell_quote(n)))
             .collect();
         format!(" --workspace{excl}")
     };
@@ -493,7 +494,7 @@ pub async fn release(
     branch: &str,
     version: Option<&str>,
 ) -> Result<String> {
-    utils::ensure_git_repo(tx, root).await?;
+    git_cmd::ensure_git_repo(tx, root).await?;
     let mut report: Vec<String> = Vec::new();
 
     // ---- 1. remote and version ----
@@ -552,16 +553,16 @@ pub async fn release(
 
     // ---- 3. commit ----
     event!(Thinking("Checking working tree status..."))?;
-    if utils::has_uncommitted_changes(tx, root).await? {
+    if git_cmd::has_uncommitted_changes(tx, root).await? {
         report.push(commit::run_commit_flow(tx, root).await?);
     }
 
     // ---- 4. push and tag ----
     // The branch has no upstream yet (e.g. the remote was just added): push with `-u`.
-    let set_upstream = !utils::git_has_upstream(tx, root).await?;
+    let set_upstream = !git_cmd::git_has_upstream(tx, root).await?;
 
     event!(Thinking("Pushing `{branch}` to `{remote}`..."))?;
-    let push_out = utils::execute_git_push(tx, root, &remote, branch, set_upstream).await?;
+    let push_out = git_cmd::execute_git_push(tx, root, &remote, branch, set_upstream).await?;
     let upstream_note = if set_upstream {
         " (upstream tracking configured)"
     } else {
@@ -574,7 +575,7 @@ pub async fn release(
     });
 
     event!(Thinking("Checking tag `{tag}` and pushing release..."))?;
-    if utils::git_tag_exists(tx, root, &tag).await? {
+    if git_cmd::git_tag_exists(tx, root, &tag).await? {
         info!(
             "Tag `{tag}` already exists in `{}`, skipping tag creation",
             root.display()
@@ -585,7 +586,7 @@ pub async fn release(
     } else {
         let tag_msg = format!("Release {tag}");
         let status =
-            utils::execute_git_tag(tx, root, &tag, Some(&tag_msg), Some(remote.as_str())).await?;
+            git_cmd::execute_git_tag(tx, root, &tag, Some(&tag_msg), Some(remote.as_str())).await?;
         report.push(format!("{status} (version `{version}` from {source})."));
         info!("Released `{tag}` on `{branch}` in `{}`", root.display());
     }
@@ -595,7 +596,7 @@ pub async fn release(
 
 /// `make test` has a target to run? (`make -n` prints the recipe without running it.)
 async fn make_has_target(tx: &Sender<Bytes>, root: &Path, target: &str) -> bool {
-    let t = lang::shell_quote(target);
+    let t = utils::shell_quote(target);
     let script = format!(
         "make -n {t} 2>&1 | grep -qE \"No rule to make target|don't know how to make\" \
          && echo NO_TARGET || echo HAS_TARGET\nexit 0"

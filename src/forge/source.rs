@@ -3,10 +3,47 @@
 
 use std::{collections::BTreeMap, fmt::Write};
 
-// ---------- lexer ----------
+/// Lines at the top of a file that are searched for the module comment.
+pub const DOC_SCAN_LINES: usize = 80;
 
-// literals) while keeping the line structure, so that text heuristics do not see commented-out
-// code such as `// pub mod fluor;`.
+/// A file shown in the tree.
+#[derive(Debug, Clone)]
+pub struct TreeFile {
+    /// Path relative to the project root, `/`-separated.
+    pub path: String,
+    /// One-line description (module documentation), if any.
+    pub doc: Option<String>,
+}
+
+/// Limits of the rendered tree.
+#[derive(Debug, Clone)]
+pub struct TreeOptions {
+    /// Files shown per directory; the rest is summarised in one line.
+    pub max_files_per_dir: usize,
+    /// Max length of a description.
+    pub doc_chars: usize,
+}
+
+impl Default for TreeOptions {
+    fn default() -> Self {
+        Self {
+            max_files_per_dir: 60,
+            doc_chars: 120,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Dir {
+    dirs: BTreeMap<String, Dir>,
+    files: Vec<(String, Option<String>)>,
+}
+
+enum Entry<'a> {
+    Dir(String, &'a Dir),
+    File(&'a str, Option<&'a str>),
+    More(usize),
+}
 
 fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -91,9 +128,7 @@ pub fn strip(src: &str, blank_strings: bool) -> String {
             if !prev_ident && j < n && chars[j] == '"' {
                 let hashes = j - start;
                 // opening: prefix, hashes and the quote stay
-                for k in i..=j {
-                    out.push(chars[k]);
-                }
+                out.extend(&chars[i..=j]);
                 i = j + 1;
                 while i < n {
                     if chars[i] == '"' && (0..hashes).all(|h| chars.get(i + 1 + h) == Some(&'#')) {
@@ -175,11 +210,6 @@ pub fn strip(src: &str, blank_strings: bool) -> String {
     out
 }
 
-// ---------- module description ----------
-
-/// Lines at the top of a file that are searched for the module comment.
-pub const DOC_SCAN_LINES: usize = 80;
-
 /// First meaningful line of the module comment (`//!`) at the top of a Rust source.
 ///
 /// Blank lines, plain `//` comments, `/* ... */` blocks (license headers) and `#![...]` attributes
@@ -220,45 +250,6 @@ pub fn module_doc(source: &str) -> Option<String> {
         return None;
     }
     None
-}
-
-// ---------- file tree ----------
-
-#[derive(Debug, Clone)]
-pub struct TreeFile {
-    /// Path relative to the project root, `/`-separated.
-    pub path: String,
-    /// One-line description (module documentation), if any.
-    pub doc: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TreeOptions {
-    /// Files shown per directory; the rest is summarised in one line.
-    pub max_files_per_dir: usize,
-    /// Max length of a description.
-    pub doc_chars: usize,
-}
-
-impl Default for TreeOptions {
-    fn default() -> Self {
-        Self {
-            max_files_per_dir: 60,
-            doc_chars: 120,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Dir {
-    dirs: BTreeMap<String, Dir>,
-    files: Vec<(String, Option<String>)>,
-}
-
-enum Entry<'a> {
-    Dir(String, &'a Dir),
-    File(&'a str, Option<&'a str>),
-    More(usize),
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -306,8 +297,10 @@ fn walk(dir: &Dir, prefix: &str, opts: &TreeOptions, out: &mut String) {
         // collapse `a/b/c/` chains: a directory with exactly one subdirectory and no files
         let mut label = name.clone();
         let mut node = child;
-        while node.files.is_empty() && node.dirs.len() == 1 {
-            let (n, c) = node.dirs.iter().next().expect("one subdirectory");
+        while node.files.is_empty()
+            && node.dirs.len() == 1
+            && let Some((n, c)) = node.dirs.iter().next()
+        {
             label.push('/');
             label.push_str(n);
             node = c;

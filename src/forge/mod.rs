@@ -1,24 +1,28 @@
-//! The `forge` skill: architecture scan, analysis, backup, build, tests and release.
+//! The `forge` skill: architecture scan, code standard, analysis, backup, build, tests and release.
 //!
-//! The modules without a dependency on the agent runtime (`project`, `source`, `lang`, `diag`,
+//! The modules without a dependency on the agent runtime (`architecture`, `standard`, `project`, `source`, `lang`, `diag`,
 //! `testplan`, `stats`, `style`, `unused`) hold the logic and are covered by their inline tests. The
 //! others work with the client machine through scripts (the agent never touches the file system or
 //! spawns processes itself): `io` (files, cargo) and `run` (build, tests, compiler diagnostics and
 //! the release, which uses the git flows of `crate::git`).
 //!
 //! Modules:
+//!   * `architecture`: the `scan` report, a section with its own file tree per crate;
+//!   * `standard`: the code standard (recommended architecture and the rules of `check`);
 //!   * `project`: the cargo workspace and the `.gitignore` matcher;
 //!   * `source`: the lexer, the module descriptions (`//!`) and the file tree;
 //!   * `lang`: languages, the build / test / backup scripts;
 //!   * `testplan`: which tests and examples to run;
 //!   * `diag`, `stats`, `style`, `unused`: the parts of the `check` report.
 
+pub mod architecture;
 pub mod diag;
 pub mod io;
 pub mod lang;
 pub mod project;
 pub mod run;
 pub mod source;
+pub mod standard;
 pub mod stats;
 pub mod style;
 pub mod testplan;
@@ -39,6 +43,31 @@ pub struct Guard {
     _permit: OwnedSemaphorePermit,
 }
 
+/// Files of the project (ignored ones are left out).
+pub struct Snapshot {
+    /// Files of the project, ignored ones left out.
+    pub files: Vec<io::FileEntry>,
+    /// Whether the list comes from git.
+    pub via_git: bool,
+}
+
+impl Snapshot {
+    /// Is there a file with this path, relative to the root?
+    pub fn has(&self, path: &str) -> bool {
+        self.files.iter().any(|f| f.path == path)
+    }
+
+    /// Names of the files in the root directory.
+    pub fn root_names(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|f| !f.path.contains('/'))
+            .map(|f| f.path.clone())
+            .collect()
+    }
+}
+
+/// Takes the lock of the project: tools working on the same directory run one at a time.
 pub async fn guard(root: &Path) -> Result<Guard> {
     static LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
     static LOCKS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -63,12 +92,7 @@ pub async fn guard(root: &Path) -> Result<Guard> {
     })
 }
 
-/// Files of the project (ignored ones are left out).
-pub struct Snapshot {
-    pub files: Vec<io::FileEntry>,
-    pub via_git: bool,
-}
-
+/// Lists the files of the project.
 pub async fn snapshot(tx: &Sender<Bytes>, root: &Path) -> Result<Snapshot> {
     let (list, _rules) = io::list_files(tx, root, false).await?;
     Ok(Snapshot {
@@ -84,21 +108,6 @@ pub async fn snapshot_with_reports(tx: &Sender<Bytes>, root: &Path) -> Result<Sn
         files: list.files,
         via_git: list.via_git,
     })
-}
-
-impl Snapshot {
-    pub fn has(&self, path: &str) -> bool {
-        self.files.iter().any(|f| f.path == path)
-    }
-
-    /// Names of the files in the root directory.
-    pub fn root_names(&self) -> Vec<String> {
-        self.files
-            .iter()
-            .filter(|f| !f.path.contains('/'))
-            .map(|f| f.path.clone())
-            .collect()
-    }
 }
 
 /// The cargo workspace of the project: `None` if there is no `Cargo.toml` in the root.

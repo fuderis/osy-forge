@@ -1,23 +1,25 @@
-use crate::prelude::*;
+//! The versions of the crates of a repository, for tags and releases.
 
+use crate::prelude::*;
+use crate::utils::shell_quote;
+
+/// A crate that has a version of its own.
 #[derive(Debug, Clone)]
 pub struct CrateVersionInfo {
     /// Display name, e.g. `kernel (crates/kernel)`.
     pub name: String,
     /// Relative path to Cargo.toml.
     pub manifest_path: PathBuf,
+    /// Version from the manifest.
     pub version: String,
 }
 
+/// Where the version of a repository was found.
 #[derive(Debug, Clone)]
 pub enum VersionResolution {
     Single(CrateVersionInfo),
     Multiple(Vec<CrateVersionInfo>),
     NoneFound,
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Parses `[package].name` and `[package].version` from a Cargo.toml file.
@@ -120,27 +122,27 @@ pub async fn resolve_cargo_version(
     let mut current_content = String::new();
 
     for line in scan_res.stdout.lines() {
-        if let Some(rest) = line.strip_prefix("===MANIFEST:") {
-            if let Some(path_str) = rest.strip_suffix("===") {
-                if let Some(prev_path) = current_path.take() {
-                    if let Some(info) = build_crate_info(prev_path, &current_content) {
-                        members.push(info);
-                    }
-                    current_content.clear();
+        if let Some(rest) = line.strip_prefix("===MANIFEST:")
+            && let Some(path_str) = rest.strip_suffix("===")
+        {
+            if let Some(prev_path) = current_path.take() {
+                if let Some(info) = build_crate_info(prev_path, &current_content) {
+                    members.push(info);
                 }
-                let clean = path_str.strip_prefix("./").unwrap_or(path_str);
-                current_path = Some(PathBuf::from(clean));
-                continue;
+                current_content.clear();
             }
+            let clean = path_str.strip_prefix("./").unwrap_or(path_str);
+            current_path = Some(PathBuf::from(clean));
+            continue;
         }
         current_content.push_str(line);
         current_content.push('\n');
     }
 
-    if let Some(last_path) = current_path {
-        if let Some(info) = build_crate_info(last_path, &current_content) {
-            members.push(info);
-        }
+    if let Some(last_path) = current_path
+        && let Some(info) = build_crate_info(last_path, &current_content)
+    {
+        members.push(info);
     }
 
     members.sort_by(|a, b| a.name.cmp(&b.name));

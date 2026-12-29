@@ -6,10 +6,57 @@
 //! The scripts are POSIX `sh`; they run on the client machine through the agent's Script event.
 //! They are plain text built here, so that they can be tested without a client.
 
+use crate::utils::shell_quote;
 use std::fmt::Write;
 
-// ---------- languages and build scripts ----------
+const PY_FIND: &str = "PY=$(command -v python3 || command -v python) || { echo 'python not found in PATH' >&2; exit 127; }\n";
 
+pub const EXIT_MARK: &str = "###FORGE_EXIT=";
+pub const LINES_MARK: &str = "###FORGE_LINES=";
+pub const MATCHES_MARK: &str = "###FORGE_MATCHES";
+pub const TAIL_MARK: &str = "###FORGE_TAIL";
+
+const SCRIPT: &str = r#"BASE=$(basename "$PWD")
+STAMP=$(date +%Y-%m-%d_%H-%M-%S)
+OUT_DIR=@@DEST@@
+mkdir -p "$OUT_DIR" || { echo "cannot create $OUT_DIR" >&2; exit 1; }
+OUT_DIR=$(cd "$OUT_DIR" && pwd) || exit 1
+OUT="$OUT_DIR/@@NAME@@-$STAMP.zip"
+LIST=$(mktemp 2>/dev/null || echo "/tmp/forge_list_$$")
+cat > "$LIST" <<'@@EOF@@'
+@@FILES@@
+@@EOF@@
+cd .. || exit 1
+while IFS= read -r f; do [ -n "$f" ] && printf '%s/%s\n' "$BASE" "$f"; done < "$LIST" > "$LIST.p"
+if command -v zip >/dev/null 2>&1; then
+  zip -q "$OUT" -@ < "$LIST.p"
+  CODE=$?
+elif command -v python3 >/dev/null 2>&1; then
+  python3 - "$OUT" "$LIST.p" <<'PY'
+import sys, os, zipfile
+out, lst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z, open(lst, encoding="utf-8", errors="surrogateescape") as f:
+    for line in f:
+        p = line.rstrip("\n")
+        if p and os.path.isfile(p):
+            z.write(p)
+PY
+  CODE=$?
+elif command -v bsdtar >/dev/null 2>&1; then
+  bsdtar -a -cf "$OUT" -T "$LIST.p"
+  CODE=$?
+else
+  echo 'no zip tool found (zip, python3 or bsdtar)' >&2
+  CODE=127
+fi
+rm -f "$LIST" "$LIST.p"
+if [ "$CODE" -ne 0 ]; then rm -f "$OUT"; echo "FORGE_FAIL=$CODE"; exit 0; fi
+echo "FORGE_OUT=$OUT"
+echo "FORGE_SIZE=$(wc -c < "$OUT" | tr -d ' ')"
+exit 0
+"#;
+
+/// Language (build system) of a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Rust,
@@ -26,6 +73,7 @@ pub enum Lang {
 }
 
 impl Lang {
+    /// Name of the language for reports.
     pub fn label(self) -> &'static str {
         match self {
             Lang::Rust => "Rust (cargo)",
@@ -42,6 +90,7 @@ impl Lang {
         }
     }
 
+    /// Reads the language from its name or a common alias.
     pub fn parse(s: &str) -> Option<Lang> {
         Some(match s.trim().to_lowercase().as_str() {
             "rust" | "cargo" | "rs" => Lang::Rust,
@@ -61,6 +110,86 @@ impl Lang {
 
     pub const NAMES: &'static str =
         "rust, node, go, python, maven, gradle, dotnet, cmake, make, zig, swift";
+}
+
+/// Options of a build or test run.
+#[derive(Debug, Clone, Default)]
+pub struct BuildOpts {
+    /// `debug` (default), `release` or the name of a custom profile.
+    pub profile: Option<String>,
+    /// Features to enable.
+    pub features: Vec<String>,
+    /// Enable all features.
+    pub all_features: bool,
+    /// Build without the default features.
+    pub no_default_features: bool,
+    /// Build only this package.
+    pub package: Option<String>,
+    /// Every crate of a Rust workspace (`--workspace`); other languages build everything anyway.
+    pub workspace: bool,
+    /// With `workspace`: only these crates (the project directory is a part of a bigger workspace).
+    pub scope: Vec<String>,
+    /// Target triple (Rust, .NET runtime) or `os/arch` (Go).
+    pub target: Option<String>,
+    /// Extra arguments passed to the build tool.
+    pub args: Vec<String>,
+}
+
+impl BuildOpts {
+    /// The build profile chosen by `profile`.
+    pub fn profile(&self) -> Profile {
+        match self
+            .profile
+            .as_deref()
+            .map(|p| p.trim().to_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("debug") | Some("dev") => Profile::Debug,
+            Some("release") | Some("prod") | Some("production") => Profile::Release,
+            Some(_) => Profile::Custom(self.profile.clone().unwrap_or_default().trim().to_string()),
+        }
+    }
+
+    fn args_str(&self) -> String {
+        self.args.iter().map(|a| format!(" {}", q(a))).collect()
+    }
+}
+
+/// Build profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Profile {
+    Debug,
+    Release,
+    Custom(String),
+}
+
+/// A shell script and the remarks about flags that the language cannot honour.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    /// Shell script that does the work.
+    pub script: String,
+    /// Flags that were ignored or changed, and why.
+    pub notes: Vec<String>,
+}
+
+/// The result of a script whose output was written to a log.
+#[derive(Debug, Clone)]
+pub struct Logged {
+    /// Exit code of the script.
+    pub code: i32,
+    /// Number of lines in the log.
+    pub total_lines: usize,
+    /// Lines that matched the pattern given to `wrap_logged`.
+    pub matches: String,
+    /// Last lines of the log.
+    pub tail: String,
+}
+
+impl Logged {
+    /// Did the script succeed?
+    pub fn ok(&self) -> bool {
+        self.code == 0
+    }
 }
 
 /// Build systems found among the files of the project root (names only, not paths).
@@ -105,12 +234,6 @@ pub fn detect(root_files: &[String]) -> Vec<Lang> {
     out
 }
 
-// ---------- quoting and arguments ----------
-
-pub fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Quotes only when needed (keeps the logged command readable).
 pub fn q(s: &str) -> String {
     let plain = !s.is_empty()
@@ -132,58 +255,6 @@ pub fn selects_packages(args: &[String]) -> bool {
     })
 }
 
-// ---------- options ----------
-
-#[derive(Debug, Clone, Default)]
-pub struct BuildOpts {
-    /// `debug` (default), `release` or the name of a custom profile.
-    pub profile: Option<String>,
-    pub features: Vec<String>,
-    pub all_features: bool,
-    pub no_default_features: bool,
-    pub package: Option<String>,
-    /// Every crate of a Rust workspace (`--workspace`); other languages build everything anyway.
-    pub workspace: bool,
-    /// With `workspace`: only these crates (the project directory is a part of a bigger workspace).
-    pub scope: Vec<String>,
-    /// Target triple (Rust, .NET runtime) or `os/arch` (Go).
-    pub target: Option<String>,
-    pub args: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Profile {
-    Debug,
-    Release,
-    Custom(String),
-}
-
-impl BuildOpts {
-    pub fn profile(&self) -> Profile {
-        match self
-            .profile
-            .as_deref()
-            .map(|p| p.trim().to_lowercase())
-            .as_deref()
-        {
-            None | Some("") | Some("debug") | Some("dev") => Profile::Debug,
-            Some("release") | Some("prod") | Some("production") => Profile::Release,
-            Some(_) => Profile::Custom(self.profile.clone().unwrap_or_default().trim().to_string()),
-        }
-    }
-
-    fn args_str(&self) -> String {
-        self.args.iter().map(|a| format!(" {}", q(a))).collect()
-    }
-}
-
-/// A shell script and the remarks about flags that the language cannot honour.
-#[derive(Debug, Clone, Default)]
-pub struct Plan {
-    pub script: String,
-    pub notes: Vec<String>,
-}
-
 fn node_pm(files: &[String]) -> &'static str {
     let has = |n: &str| files.iter().any(|f| f == n);
     if has("pnpm-lock.yaml") {
@@ -196,8 +267,6 @@ fn node_pm(files: &[String]) -> &'static str {
         "npm"
     }
 }
-
-const PY_FIND: &str = "PY=$(command -v python3 || command -v python) || { echo 'python not found in PATH' >&2; exit 127; }\n";
 
 fn unsupported(
     plan: &mut Plan,
@@ -227,8 +296,7 @@ fn unsupported(
     }
 }
 
-// ---------- build ----------
-
+/// The build script of the language.
 pub fn build_plan(lang: Lang, o: &BuildOpts, root_files: &[String]) -> Plan {
     let mut p = Plan::default();
     let profile = o.profile();
@@ -418,8 +486,7 @@ pub fn build_plan(lang: Lang, o: &BuildOpts, root_files: &[String]) -> Plan {
     p
 }
 
-// ---------- test (every language except Rust: see `testplan`) ----------
-
+/// The test script of the language; `name` limits it to the matching tests.
 pub fn test_plan(lang: Lang, name: Option<&str>, o: &BuildOpts, root_files: &[String]) -> Plan {
     let mut p = Plan::default();
     let profile = o.profile();
@@ -575,13 +642,6 @@ pub fn test_plan(lang: Lang, name: Option<&str>, o: &BuildOpts, root_files: &[St
     p
 }
 
-// ---------- running with a bounded output ----------
-
-pub const EXIT_MARK: &str = "###FORGE_EXIT=";
-pub const LINES_MARK: &str = "###FORGE_LINES=";
-pub const MATCHES_MARK: &str = "###FORGE_MATCHES";
-pub const TAIL_MARK: &str = "###FORGE_TAIL";
-
 /// Wraps a script so that its whole output goes to a log file and only a bounded part is printed:
 /// the exit code, the total number of lines, the lines matching `grep_pattern` (at most 500, an
 /// extended regex; they carry the test summary even when it is far from the end) and the last
@@ -604,21 +664,6 @@ pub fn wrap_logged(script: &str, tail: usize, grep_pattern: Option<&str>) -> Str
          rm -f \"$LOG\"\n\
          exit 0\n"
     )
-}
-
-#[derive(Debug, Clone)]
-pub struct Logged {
-    pub code: i32,
-    pub total_lines: usize,
-    /// Lines that matched the pattern given to `wrap_logged`.
-    pub matches: String,
-    pub tail: String,
-}
-
-impl Logged {
-    pub fn ok(&self) -> bool {
-        self.code == 0
-    }
 }
 
 /// Parses the output of a script wrapped with `wrap_logged`.
@@ -662,8 +707,6 @@ pub fn parse_logged(stdout: &str) -> Option<Logged> {
     })
 }
 
-// ---------- backup archive ----------
-
 // `<project>-<datetime>.zip` (with `zip`, or `python3`, or `bsdtar`), the destination and the
 // names. The script is plain text built here, so that it can be tested without a client.
 
@@ -682,6 +725,7 @@ pub fn dest_expr(dest: &str) -> Result<String, String> {
     }
 }
 
+/// The name reduced to characters that are safe in a file name.
 pub fn safe_name(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -694,6 +738,7 @@ pub fn safe_name(name: &str) -> String {
         .collect()
 }
 
+/// The size in human readable units.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = bytes as f64;
@@ -708,46 +753,6 @@ pub fn human_size(bytes: u64) -> String {
         format!("{v:.1} {}", UNITS[u])
     }
 }
-
-const SCRIPT: &str = r#"BASE=$(basename "$PWD")
-STAMP=$(date +%Y-%m-%d_%H-%M-%S)
-OUT_DIR=@@DEST@@
-mkdir -p "$OUT_DIR" || { echo "cannot create $OUT_DIR" >&2; exit 1; }
-OUT_DIR=$(cd "$OUT_DIR" && pwd) || exit 1
-OUT="$OUT_DIR/@@NAME@@-$STAMP.zip"
-LIST=$(mktemp 2>/dev/null || echo "/tmp/forge_list_$$")
-cat > "$LIST" <<'@@EOF@@'
-@@FILES@@
-@@EOF@@
-cd .. || exit 1
-while IFS= read -r f; do [ -n "$f" ] && printf '%s/%s\n' "$BASE" "$f"; done < "$LIST" > "$LIST.p"
-if command -v zip >/dev/null 2>&1; then
-  zip -q "$OUT" -@ < "$LIST.p"
-  CODE=$?
-elif command -v python3 >/dev/null 2>&1; then
-  python3 - "$OUT" "$LIST.p" <<'PY'
-import sys, os, zipfile
-out, lst = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z, open(lst, encoding="utf-8", errors="surrogateescape") as f:
-    for line in f:
-        p = line.rstrip("\n")
-        if p and os.path.isfile(p):
-            z.write(p)
-PY
-  CODE=$?
-elif command -v bsdtar >/dev/null 2>&1; then
-  bsdtar -a -cf "$OUT" -T "$LIST.p"
-  CODE=$?
-else
-  echo 'no zip tool found (zip, python3 or bsdtar)' >&2
-  CODE=127
-fi
-rm -f "$LIST" "$LIST.p"
-if [ "$CODE" -ne 0 ]; then rm -f "$OUT"; echo "FORGE_FAIL=$CODE"; exit 0; fi
-echo "FORGE_OUT=$OUT"
-echo "FORGE_SIZE=$(wc -c < "$OUT" | tr -d ' ')"
-exit 0
-"#;
 
 /// The script for `files` (relative paths, one per line): the archive `<name>-<datetime>.zip`
 /// with a top-level directory is created in `dest_sh` (a shell expression from `dest_expr`).

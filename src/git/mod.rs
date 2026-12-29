@@ -4,6 +4,8 @@
 //!
 //! `refs` has no dependency on the agent runtime and is covered by the tests in `tests/`.
 
+pub mod cmd;
 pub mod commit;
 pub mod ops;
 pub mod refs;
+pub mod version;

@@ -1,5 +1,5 @@
 //! The project model: the cargo workspace (`cargo metadata` -> packages, targets, dependencies,
-//! features, rendered into `project-tree.md`) and the own `.gitignore` matcher that decides which
+//! features, rendered for `project-tree.md`) and the own `.gitignore` matcher that decides which
 //! files belong to the project at all.
 
 use serde_json::Value;
@@ -12,12 +12,14 @@ use std::{
 /// Reports of the skill are written here, relative to the project root.
 pub const OUT_DIR: &str = "docs/forge";
 
-// ---------- cargo workspace ----------
-
+/// A target of a package: library, binary, test, example or bench.
 #[derive(Debug, Clone)]
 pub struct TargetInfo {
+    /// Name of the target.
     pub name: String,
+    /// Kinds reported by cargo (`lib`, `bin`, `test`...).
     pub kinds: Vec<String>,
+    /// Crate types that the target is built into.
     pub crate_types: Vec<String>,
     /// Path relative to the project root (`/`-separated).
     pub src_path: String,
@@ -26,19 +28,26 @@ pub struct TargetInfo {
 }
 
 impl TargetInfo {
+    /// Is the target of this kind?
     pub fn has_kind(&self, kind: &str) -> bool {
         self.kinds.iter().any(|k| k == kind)
     }
 }
 
+/// A dependency declared in a manifest.
 #[derive(Debug, Clone)]
 pub struct DepInfo {
+    /// Name of the dependency.
     pub name: String,
+    /// Version requirement.
     pub req: String,
     /// normal | dev | build
     pub kind: String,
+    /// Whether it is enabled only by a feature.
     pub optional: bool,
+    /// Whether it is a crate of the same workspace.
     pub workspace_internal: bool,
+    /// Features that the manifest turns on.
     pub features: Vec<String>,
     /// `cfg(...)` / target triple restriction.
     pub target: Option<String>,
@@ -48,34 +57,195 @@ pub struct DepInfo {
     pub rename: Option<String>,
 }
 
+/// A crate of the workspace.
 #[derive(Debug, Clone)]
 pub struct PackageInfo {
+    /// Name of the package.
     pub name: String,
+    /// Version of the package.
     pub version: String,
     /// Package directory relative to the project root (`.` for the root package).
     pub dir: String,
+    /// `description` of the manifest.
     pub description: Option<String>,
+    /// Rust edition.
     pub edition: Option<String>,
+    /// `license` of the manifest.
     pub license: Option<String>,
+    /// `repository` of the manifest.
     pub repository: Option<String>,
+    /// Minimal supported Rust version.
     pub rust_version: Option<String>,
     /// `Some([])` = `publish = false`.
     pub publish: Option<Vec<String>>,
     /// Feature name -> what it enables.
     pub features: Vec<(String, Vec<String>)>,
+    /// Targets of the package.
     pub targets: Vec<TargetInfo>,
+    /// Dependencies of all kinds.
     pub dependencies: Vec<DepInfo>,
 }
 
+/// A cargo workspace, limited to the project directory.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     /// Workspace root reported by cargo (absolute).
     pub workspace_root: String,
+    /// Crates of the workspace, sorted by name.
     pub packages: Vec<PackageInfo>,
     /// Members that live outside of the project directory (not analysed).
     pub outside: Vec<String>,
     /// Members dropped because `.gitignore` excludes them.
     pub ignored: Vec<String>,
+}
+
+impl Workspace {
+    /// Absolute path of the workspace root, if cargo reported it.
+    pub fn root_path(&self) -> PathBuf {
+        PathBuf::from(&self.workspace_root)
+    }
+
+    /// The main crate of a multi-crate project: the package whose `Cargo.toml` (and `src/`) lies in
+    /// the project root. A virtual workspace has none.
+    pub fn main_package(&self) -> Option<&PackageInfo> {
+        self.packages.iter().find(|p| p.dir == ".")
+    }
+
+    /// The project directory covers only a part of the workspace (it is a sub-crate or a group of
+    /// them): cargo must be pointed at the packages explicitly, `--workspace` would reach beyond.
+    pub fn is_scoped(&self) -> bool {
+        !self.outside.is_empty()
+    }
+
+    /// ` -p a -p b` for every package of the scope.
+    pub fn package_flags(&self) -> String {
+        self.packages
+            .iter()
+            .map(|p| format!(" -p {}", quote_if_needed(&p.name)))
+            .collect()
+    }
+
+    /// Features of any package defined? (used to decide on an `--all-features` retry)
+    pub fn has_features(&self) -> bool {
+        self.packages.iter().any(|p| !p.features.is_empty())
+    }
+
+    /// Keeps only the packages for which `keep(dir)` is true.
+    pub fn retain_dirs(&mut self, keep: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut dropped = Vec::new();
+        self.packages.retain(|p| {
+            if keep(&p.dir) {
+                true
+            } else {
+                dropped.push(p.name.clone());
+                false
+            }
+        });
+        self.ignored.extend(dropped.iter().cloned());
+        dropped
+    }
+}
+
+//
+// `git ls-files` never treats *tracked* files as ignored and does nothing outside of a repository.
+// The user's intent is simpler: whatever `.gitignore` lists is not part of the project. So the root
+// `.gitignore` is read on the client (through a script) and applied on top of git's answer.
+//
+// Supported: comments, `/anchored`, `dir/`, `*`, `?`, `**`. If the file contains negations (`!x`)
+// the matcher is disabled (it cannot be applied safely) and only git's answer is used.
+
+#[derive(Debug, Clone)]
+struct Rule {
+    pattern: String,
+    /// Matched against the whole path from the root (pattern had a leading or inner `/`).
+    anchored: bool,
+    /// Pattern ended with `/`: only directories match.
+    dir_only: bool,
+}
+
+/// The rules of one `.gitignore` file, for projects without git.
+#[derive(Debug, Clone, Default)]
+pub struct IgnoreRules {
+    rules: Vec<Rule>,
+}
+
+impl IgnoreRules {
+    /// Reads the rules from the text of a `.gitignore`.
+    pub fn parse(text: &str) -> Self {
+        let mut rules = Vec::new();
+
+        for raw in text.lines() {
+            let line = raw.trim_end();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('!') {
+                // negations cannot be applied safely by this simple matcher
+                return Self::default();
+            }
+            let line = line
+                .strip_prefix("\\#")
+                .map(|r| format!("#{r}"))
+                .unwrap_or_else(|| line.to_string());
+
+            let mut pat = line.as_str();
+            let mut anchored = false;
+            let mut dir_only = false;
+            if let Some(r) = pat.strip_prefix('/') {
+                pat = r;
+                anchored = true;
+            }
+            if let Some(r) = pat.strip_suffix('/') {
+                pat = r;
+                dir_only = true;
+            }
+            if pat.is_empty() {
+                continue;
+            }
+            if pat.contains('/') {
+                anchored = true;
+            }
+            rules.push(Rule {
+                pattern: pat.to_string(),
+                anchored,
+                dir_only,
+            });
+        }
+        Self { rules }
+    }
+
+    /// Are there no rules?
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// `path`: relative to the root, `/`-separated. A path is ignored if it or any parent matches.
+    pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let comps: Vec<&str> = path
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+
+        for k in 1..=comps.len() {
+            let prefix = comps[..k].join("/");
+            let last = comps[k - 1];
+            let prefix_is_dir = k < comps.len() || is_dir;
+
+            for r in &self.rules {
+                if r.dir_only && !prefix_is_dir {
+                    continue;
+                }
+                let target = if r.anchored { prefix.as_str() } else { last };
+                if glob(r.pattern.as_bytes(), target.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Path relative to `root` (forward slashes); `None` if it is outside of `root`.
@@ -219,53 +389,6 @@ pub fn parse_metadata(json: &str, root: &Path) -> Result<Workspace, String> {
     })
 }
 
-impl Workspace {
-    /// Absolute path of the workspace root, if cargo reported it.
-    pub fn root_path(&self) -> PathBuf {
-        PathBuf::from(&self.workspace_root)
-    }
-
-    /// The main crate of a multi-crate project: the package whose `Cargo.toml` (and `src/`) lies in
-    /// the project root. A virtual workspace has none.
-    pub fn main_package(&self) -> Option<&PackageInfo> {
-        self.packages.iter().find(|p| p.dir == ".")
-    }
-
-    /// The project directory covers only a part of the workspace (it is a sub-crate or a group of
-    /// them): cargo must be pointed at the packages explicitly, `--workspace` would reach beyond.
-    pub fn is_scoped(&self) -> bool {
-        !self.outside.is_empty()
-    }
-
-    /// ` -p a -p b` for every package of the scope.
-    pub fn package_flags(&self) -> String {
-        self.packages
-            .iter()
-            .map(|p| format!(" -p {}", quote_if_needed(&p.name)))
-            .collect()
-    }
-
-    /// Features of any package defined? (used to decide on an `--all-features` retry)
-    pub fn has_features(&self) -> bool {
-        self.packages.iter().any(|p| !p.features.is_empty())
-    }
-
-    /// Keeps only the packages for which `keep(dir)` is true.
-    pub fn retain_dirs(&mut self, keep: impl Fn(&str) -> bool) -> Vec<String> {
-        let mut dropped = Vec::new();
-        self.packages.retain(|p| {
-            if keep(&p.dir) {
-                true
-            } else {
-                dropped.push(p.name.clone());
-                false
-            }
-        });
-        self.ignored.extend(dropped.iter().cloned());
-        dropped
-    }
-}
-
 fn quote_if_needed(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -300,8 +423,8 @@ fn cell(s: &str, max: usize) -> String {
     cut.replace('|', "\\|")
 }
 
-/// Renders the workspace section of `project-tree.md`.
-pub fn render_workspace(ws: &Workspace, max_deps: usize) -> String {
+/// Renders the overview of the workspace: the table of crates and how they depend on each other.
+pub fn render_overview(ws: &Workspace) -> String {
     let mut md = String::new();
     let _ = writeln!(md, "{} package(s).\n", ws.packages.len());
     if !ws.outside.is_empty() {
@@ -357,222 +480,125 @@ pub fn render_workspace(ws: &Workspace, max_deps: usize) -> String {
         let _ = writeln!(md, "No dependencies between workspace crates.");
     }
 
-    for p in &ws.packages {
-        let _ = writeln!(md, "\n### `{}` {}\n", p.name, p.version);
-        let _ = writeln!(md, "- Path: `{}`", p.dir);
-        if let Some(d) = &p.description {
-            let _ = writeln!(md, "- Description: {d}");
-        }
-        let mut info = Vec::new();
-        if let Some(e) = &p.edition {
-            info.push(format!("edition {e}"));
-        }
-        if let Some(r) = &p.rust_version {
-            info.push(format!("rust {r}"));
-        }
-        if let Some(l) = &p.license {
-            info.push(format!("license {l}"));
-        }
-        if matches!(&p.publish, Some(list) if list.is_empty()) {
-            info.push("not published".to_string());
-        }
-        if !info.is_empty() {
-            let _ = writeln!(md, "- Info: {}", info.join(", "));
-        }
-        if let Some(r) = &p.repository {
-            let _ = writeln!(md, "- Repository: {r}");
-        }
-
-        let _ = writeln!(md, "- Targets:");
-        for t in &p.targets {
-            let req = if t.required_features.is_empty() {
-                String::new()
-            } else {
-                format!(" (requires features: {})", t.required_features.join(", "))
-            };
-            let _ = writeln!(
-                md,
-                "  - `{}` [{}] `{}`{req}",
-                t.name,
-                t.kinds.join(", "),
-                t.src_path
-            );
-        }
-
-        if !p.features.is_empty() {
-            let items: Vec<String> = p
-                .features
-                .iter()
-                .map(|(n, e)| {
-                    if e.is_empty() {
-                        format!("`{n}`")
-                    } else {
-                        format!("`{n}` = [{}]", e.join(", "))
-                    }
-                })
-                .collect();
-            let _ = writeln!(md, "- Features: {}", join_limited(&items, max_deps));
-        }
-
-        // dependencies by kind, workspace crates first
-        for (kind, title) in [
-            ("normal", "Dependencies"),
-            ("dev", "Dev-dependencies"),
-            ("build", "Build-dependencies"),
-        ] {
-            let mut items: Vec<(bool, String)> = p
-                .dependencies
-                .iter()
-                .filter(|d| d.kind == kind)
-                .map(|d| {
-                    let mut tags = Vec::new();
-                    if d.optional {
-                        tags.push("optional".to_string());
-                    }
-                    if let Some(path) = &d.path {
-                        tags.push(format!("path {path}"));
-                    }
-                    if let Some(t) = &d.target {
-                        tags.push(format!("target {t}"));
-                    }
-                    if let Some(r) = &d.rename {
-                        tags.push(format!("as {r}"));
-                    }
-                    if !d.features.is_empty() {
-                        tags.push(format!("features {}", d.features.join("+")));
-                    }
-                    let tags = if tags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", tags.join("; "))
-                    };
-                    // path dependencies have no meaningful requirement ("*")
-                    let version = if d.req.is_empty() || d.req == "*" {
-                        String::new()
-                    } else {
-                        format!(" {}", d.req)
-                    };
-                    (
-                        !d.workspace_internal,
-                        format!("`{}`{version}{tags}", d.name),
-                    )
-                })
-                .collect();
-            if items.is_empty() {
-                continue;
-            }
-            items.sort();
-            let names: Vec<String> = items.into_iter().map(|x| x.1).collect();
-            let _ = writeln!(
-                md,
-                "- {title} ({}): {}",
-                names.len(),
-                join_limited(&names, max_deps)
-            );
-        }
-    }
     md
 }
 
-// ---------- .gitignore matcher ----------
-
-//
-// `git ls-files` never treats *tracked* files as ignored and does nothing outside of a repository.
-// The user's intent is simpler: whatever `.gitignore` lists is not part of the project. So the root
-// `.gitignore` is read on the client (through a script) and applied on top of git's answer.
-//
-// Supported: comments, `/anchored`, `dir/`, `*`, `?`, `**`. If the file contains negations (`!x`)
-// the matcher is disabled (it cannot be applied safely) and only git's answer is used.
-
-#[derive(Debug, Clone)]
-struct Rule {
-    pattern: String,
-    /// Matched against the whole path from the root (pattern had a leading or inner `/`).
-    anchored: bool,
-    /// Pattern ended with `/`: only directories match.
-    dir_only: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct IgnoreRules {
-    rules: Vec<Rule>,
-}
-
-impl IgnoreRules {
-    pub fn parse(text: &str) -> Self {
-        let mut rules = Vec::new();
-
-        for raw in text.lines() {
-            let line = raw.trim_end();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with('!') {
-                // negations cannot be applied safely by this simple matcher
-                return Self::default();
-            }
-            let line = line
-                .strip_prefix("\\#")
-                .map(|r| format!("#{r}"))
-                .unwrap_or_else(|| line.to_string());
-
-            let mut pat = line.as_str();
-            let mut anchored = false;
-            let mut dir_only = false;
-            if let Some(r) = pat.strip_prefix('/') {
-                pat = r;
-                anchored = true;
-            }
-            if let Some(r) = pat.strip_suffix('/') {
-                pat = r;
-                dir_only = true;
-            }
-            if pat.is_empty() {
-                continue;
-            }
-            if pat.contains('/') {
-                anchored = true;
-            }
-            rules.push(Rule {
-                pattern: pat.to_string(),
-                anchored,
-                dir_only,
-            });
-        }
-        Self { rules }
+/// Renders the section of one crate: metadata, targets, features and dependencies.
+pub fn render_package(p: &PackageInfo, max_deps: usize) -> String {
+    let mut md = String::new();
+    let _ = writeln!(md, "## `{}` {}\n", p.name, p.version);
+    let _ = writeln!(md, "- Path: `{}`", p.dir);
+    if let Some(d) = &p.description {
+        let _ = writeln!(md, "- Description: {d}");
+    }
+    let mut info = Vec::new();
+    if let Some(e) = &p.edition {
+        info.push(format!("edition {e}"));
+    }
+    if let Some(r) = &p.rust_version {
+        info.push(format!("rust {r}"));
+    }
+    if let Some(l) = &p.license {
+        info.push(format!("license {l}"));
+    }
+    if matches!(&p.publish, Some(list) if list.is_empty()) {
+        info.push("not published".to_string());
+    }
+    if !info.is_empty() {
+        let _ = writeln!(md, "- Info: {}", info.join(", "));
+    }
+    if let Some(r) = &p.repository {
+        let _ = writeln!(md, "- Repository: {r}");
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+    let _ = writeln!(md, "- Targets:");
+    for t in &p.targets {
+        let req = if t.required_features.is_empty() {
+            String::new()
+        } else {
+            format!(" (requires features: {})", t.required_features.join(", "))
+        };
+        let _ = writeln!(
+            md,
+            "  - `{}` [{}] `{}`{req}",
+            t.name,
+            t.kinds.join(", "),
+            t.src_path
+        );
     }
 
-    /// `path`: relative to the root, `/`-separated. A path is ignored if it or any parent matches.
-    pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
-        if self.rules.is_empty() {
-            return false;
-        }
-        let comps: Vec<&str> = path
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
+    if !p.features.is_empty() {
+        let items: Vec<String> = p
+            .features
+            .iter()
+            .map(|(n, e)| {
+                if e.is_empty() {
+                    format!("`{n}`")
+                } else {
+                    format!("`{n}` = [{}]", e.join(", "))
+                }
+            })
             .collect();
-
-        for k in 1..=comps.len() {
-            let prefix = comps[..k].join("/");
-            let last = comps[k - 1];
-            let prefix_is_dir = k < comps.len() || is_dir;
-
-            for r in &self.rules {
-                if r.dir_only && !prefix_is_dir {
-                    continue;
-                }
-                let target = if r.anchored { prefix.as_str() } else { last };
-                if glob(r.pattern.as_bytes(), target.as_bytes()) {
-                    return true;
-                }
-            }
-        }
-        false
+        let _ = writeln!(md, "- Features: {}", join_limited(&items, max_deps));
     }
+
+    // dependencies by kind, workspace crates first
+    for (kind, title) in [
+        ("normal", "Dependencies"),
+        ("dev", "Dev-dependencies"),
+        ("build", "Build-dependencies"),
+    ] {
+        let mut items: Vec<(bool, String)> = p
+            .dependencies
+            .iter()
+            .filter(|d| d.kind == kind)
+            .map(|d| {
+                let mut tags = Vec::new();
+                if d.optional {
+                    tags.push("optional".to_string());
+                }
+                if let Some(path) = &d.path {
+                    tags.push(format!("path {path}"));
+                }
+                if let Some(t) = &d.target {
+                    tags.push(format!("target {t}"));
+                }
+                if let Some(r) = &d.rename {
+                    tags.push(format!("as {r}"));
+                }
+                if !d.features.is_empty() {
+                    tags.push(format!("features {}", d.features.join("+")));
+                }
+                let tags = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", tags.join("; "))
+                };
+                // path dependencies have no meaningful requirement ("*")
+                let version = if d.req.is_empty() || d.req == "*" {
+                    String::new()
+                } else {
+                    format!(" {}", d.req)
+                };
+                (
+                    !d.workspace_internal,
+                    format!("`{}`{version}{tags}", d.name),
+                )
+            })
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        items.sort();
+        let names: Vec<String> = items.into_iter().map(|x| x.1).collect();
+        let _ = writeln!(
+            md,
+            "- {title} ({}): {}",
+            names.len(),
+            join_limited(&names, max_deps)
+        );
+    }
+    md
 }
 
 /// Version control data and build output: never part of the project files, whatever
@@ -628,7 +654,9 @@ fn glob(p: &[u8], t: &[u8]) -> bool {
 mod tests {
     /// Tests of the `cargo metadata` parser and of the workspace rendering.
     mod metadata {
-        use crate::forge::project::{parse_metadata, rel_to, render_workspace as render};
+        use crate::forge::project::{
+            Workspace, parse_metadata, rel_to, render_overview, render_package,
+        };
         use std::path::Path;
 
         pub const METADATA: &str = r#"{
@@ -658,6 +686,14 @@ mod tests {
      "manifest_path": "/other/far/Cargo.toml", "targets": [], "dependencies": [], "features": {}}
   ]
 }"#;
+
+        /// The overview followed by the sections of all crates.
+        fn render(ws: &Workspace, max_deps: usize) -> String {
+            let packages = ws.packages.iter().map(|p| render_package(p, max_deps));
+            std::iter::once(render_overview(ws))
+                .chain(packages)
+                .collect()
+        }
 
         #[test]
         fn relative_paths() {

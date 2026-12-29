@@ -3,7 +3,7 @@
 use crate::prelude::DynError;
 use macron::{Display, Error, From};
 
-// The error
+/// Errors of the agent.
 #[derive(Debug, Display, Error, From)]
 pub enum Error {
     #[display(fmt = "{0}")]
