@@ -55,7 +55,7 @@ pub enum SkillKind {
     )]
     Forge,
 
-    /// Files of the project on the user's machine (find, read, edit, move, delete) and shell or Python scripts there.
+    /// Files management on the user's machine (find, read, edit, move, delete) and Shell or Python scripts running.
     #[tool(
         name = "stat",
         description = "Type, size and modification time of a file or directory."

@@ -1,0 +1,38 @@
+diff --git a/src/git/ops.rs b/src/git/ops.rs
+index 3d579a7..907793a 100644
+--- a/src/git/ops.rs
++++ b/src/git/ops.rs
+@@ -67,6 +67,20 @@ pub async fn push(
+         .filter(|s| !s.is_empty())
+         .unwrap_or("origin");
+ 
++    // the name comes from the model: a URL, a path or an option would send the code elsewhere
++    // (or change what push does) without a question
++    let known = cmd::git_remotes(tx, root).await?;
++    if !known.iter().any(|name| name == remote) {
++        return Err(Error::Custom(format!(
++            "`{remote}` is not a configured remote of this repository. Configured: {}.",
++            if known.is_empty() { "none".into() } else { known.join(", ") }
++        ))
++        .into());
++    }
++    if branch.starts_with('-') || !cmd::is_valid_branch_name(tx, root, branch).await? {
++        return Err(Error::Custom(format!("`{branch}` is not a valid git branch name.")).into());
++    }
++
+     event!(Thinking("Pushing `{branch}` to `{remote}`..."))?;
+ 
+     let output = cmd::execute_git_push(tx, root, remote, branch, false).await?;
+diff --git a/src/skills/workspace.rs b/src/skills/workspace.rs
+index 5d6834d..7621f2c 100644
+--- a/src/skills/workspace.rs
++++ b/src/skills/workspace.rs
+@@ -325,7 +325,7 @@ pub async fn handle_remove(tx: Sender<Bytes>, query: ToolQuery<RemoveAction>) ->
+     if recursive {
+         let question = format!(
+             "Remove `{path}` with everything inside? Large files cannot be restored. \
+-             If it is a symlink, the directory it points to is removed."
++             A symlink is removed by itself, its target stays."
+         );
+         let answer = event!(Confirm(question, No), FILE_WAIT)?;
+         if !matches!(answer, Confirm::Yes | Confirm::Always) {
